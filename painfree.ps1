@@ -23,7 +23,7 @@
 param(
     # How many days of event logs and program logs to look back over.
     [int]$Days = 7,
-    # Where to write the report. Defaults to the Desktop (or TEMP if there is no Desktop).
+    # Where to write the report. Defaults to the signed-in user's Desktop (or TEMP if there is no Desktop).
     [string]$OutputPath,
     # Do not open the report in a browser when finished.
     [switch]$NoOpen,
@@ -1799,9 +1799,39 @@ render();
 '@
     $html = $html.Replace('__DATA__', $json)
 
+    # The Desktop of the person signed in to this session, even when the
+    # elevated prompt runs as a different admin account (or as SYSTEM).
+    function Get-UserDesktop {
+        $own = [Environment]::GetFolderPath('Desktop')
+        try {
+            $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            $sid = $null
+            $mySession = (Get-Process -Id $PID).SessionId
+            # Owner of explorer.exe in this session, else the console user
+            foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" -ErrorAction Stop | Sort-Object { $_.SessionId -ne $mySession })) {
+                $o = Invoke-CimMethod -InputObject $p -MethodName GetOwnerSid -ErrorAction SilentlyContinue
+                if ($o -and $o.Sid) { $sid = $o.Sid; break }
+            }
+            if (-not $sid) {
+                $u = (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).UserName
+                if ($u) { $sid = (New-Object Security.Principal.NTAccount $u).Translate([Security.Principal.SecurityIdentifier]).Value }
+            }
+            if (-not $sid -or $sid -eq $me) { return $own }
+            $prof = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid" -ErrorAction Stop).ProfileImagePath
+            $cand = @()
+            # Read unexpanded: %USERPROFILE% must be the user's, not ours
+            $usf = Get-Item "Registry::HKEY_USERS\$sid\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders" -ErrorAction SilentlyContinue
+            $raw = if ($usf) { $usf.GetValue('Desktop', $null, 'DoNotExpandEnvironmentNames') }
+            if ($raw) { $cand += ($raw -replace '(?i)%USERPROFILE%', $prof) }
+            $cand += (Join-Path $prof 'Desktop'), (Join-Path $prof 'OneDrive\Desktop')
+            foreach ($c in $cand) { $c = [Environment]::ExpandEnvironmentVariables($c); if ($c -and (Test-Path -LiteralPath $c)) { return $c } }
+        } catch { }
+        return $own
+    }
+
     if (-not $OutputPath) {
-        $desk = [Environment]::GetFolderPath('Desktop')
-        if (-not $desk -or -not (Test-Path $desk)) { $desk = $env:TEMP }
+        $desk = Get-UserDesktop
+        if (-not $desk -or -not (Test-Path $desk)) { $desk = [IO.Path]::GetTempPath() }
         $OutputPath = Join-Path $desk ("Painfree-{0}-{1:yyyyMMdd-HHmm}.html" -f $env:COMPUTERNAME, (Get-Date))
     }
     elseif ((Test-Path $OutputPath -PathType Container)) {

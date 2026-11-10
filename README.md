@@ -12,7 +12,7 @@ Open PowerShell **as Administrator** and run:
 [Net.ServicePointManager]::SecurityProtocol = 'Tls12'; irm https://raw.githubusercontent.com/kconsulting786/painfree/main/painfree.ps1 | iex
 ```
 
-The report opens in your browser when the scan finishes. It is saved to the Desktop as `Painfree-<COMPUTER>-<date>.html`, with a `.json` copy of the raw data next to it.
+The report opens in your browser when the scan finishes. It is saved to the Desktop of the signed-in user (even if the elevated prompt runs as a different admin account) as `Painfree-<COMPUTER>-<date>.html`, with a `.json` copy of the raw data next to it.
 
 To pass options, use this form:
 
@@ -23,7 +23,7 @@ To pass options, use this form:
 | Option | What it does |
 |---|---|
 | `-Days <n>` | How many days of logs to look back over (default 7). |
-| `-OutputPath <path>` | File or folder to write the report to (default: Desktop). |
+| `-OutputPath <path>` | File or folder to write the report to (default: the signed-in user's Desktop). |
 | `-NoOpen` | Don't open the report when done (handy on Server Core). |
 | `-Quick` | Skip the slower checks: program log scan, folder sizes and dcdiag. |
 | `-Upload` | Also upload the report to a private GitHub repo for later analysis (see below). |
