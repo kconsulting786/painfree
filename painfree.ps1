@@ -5,8 +5,9 @@
 .DESCRIPTION
     Scans event logs, program logs, services, disks, registry, security settings,
     installed programs and any detected server roles (IIS, SQL Server, AD DS, DNS,
-    DHCP, Hyper-V, Exchange, WSUS), then writes a self-contained HTML report with
-    a proposed fix for every finding.
+    DHCP, Hyper-V, Exchange, WSUS, Remote Desktop Services), looks for signs of
+    compromise and attacker persistence, then writes a self-contained HTML report
+    with a proposed fix for every finding.
 
     Painfree NEVER changes anything. Every fix is shown for you to review and run.
 
@@ -23,18 +24,29 @@
 param(
     # How many days of event logs and program logs to look back over.
     [int]$Days = 7,
-    # Where to write the report. Defaults to the Desktop (or TEMP if there is no Desktop).
+    # Where to write the report. Defaults to the signed-in user's Desktop (or TEMP if there is no Desktop).
     [string]$OutputPath,
     # Do not open the report in a browser when finished.
     [switch]$NoOpen,
     # Skip the slower checks (program log scan, folder sizes, dcdiag).
-    [switch]$Quick
+    [switch]$Quick,
+    # Upload the report to a PRIVATE GitHub repository for later analysis.
+    [switch]$Upload,
+    # owner/repo to upload to. Must be private.
+    [string]$UploadRepo = 'kconsulting786/painfree-results',
+    # Fine-grained GitHub token with Contents read/write on UploadRepo only.
+    # If not given: uses $env:PAINFREE_TOKEN, then a token saved with -SaveToken, then asks.
+    [string]$UploadToken,
+    # Save the token on this machine (DPAPI-encrypted, admins only) so later -Upload runs need no prompt.
+    [switch]$SaveToken,
+    # Delete the token saved on this machine and stop.
+    [switch]$ClearToken
 )
 
-$PainfreeVersion = '0.1.0'
+$PainfreeVersion = '0.3.0'
 
 function Start-Painfree {
-    param([int]$Days, [string]$OutputPath, [switch]$NoOpen, [switch]$Quick)
+    param([int]$Days, [string]$OutputPath, [switch]$NoOpen, [switch]$Quick, [switch]$Upload, [string]$UploadRepo, [string]$UploadToken, [switch]$SaveToken, [switch]$ClearToken)
 
     $ErrorActionPreference = 'SilentlyContinue'
     $ProgressPreference = 'SilentlyContinue'
@@ -47,7 +59,10 @@ function Start-Painfree {
         Checks   = New-Object System.Collections.Generic.List[object]
         Roles    = New-Object System.Collections.Generic.List[string]
         Info     = [ordered]@{}
+        Events   = @{}
         Start    = (Get-Date).AddDays(-$Days)
+        PublicAttackers = @()
+        LastUpdate = $null
     }
 
     function Add-Finding {
@@ -166,6 +181,8 @@ function Start-Painfree {
             $p = $Matches[3]
         }
         if ($p -notmatch '^(?i)[a-z]:\\') { return $null }
+        # Windows runs "C:\path\app" as app.exe when no extension is given
+        if (-not [IO.Path]::GetExtension($p) -and -not (Test-Path -LiteralPath $p) -and (Test-Path -LiteralPath "$p.exe")) { $p = "$p.exe" }
         return $p
     }
 
@@ -175,6 +192,114 @@ function Start-Painfree {
         if ($App.UninstallString -match '(?i)msiexec(\.exe)?\s+/[ix]\s*(\{[0-9a-f-]+\})') { return "msiexec.exe /x $($Matches[2])" }
         return $App.UninstallString
     }
+
+    # Reads events record by record. Get-WinEvent -ErrorAction Stop gives up on the whole log when a
+    # single record cannot be read ("The parameter is incorrect" on some Server 2016 DCs); this skips
+    # the bad record and carries on.
+    function Get-EventsSafe {
+        param([string]$LogName, [string]$XPath = '*', [int]$Max = 20000)
+        $list = New-Object System.Collections.Generic.List[object]
+        $reader = $null
+        try {
+            $query = New-Object System.Diagnostics.Eventing.Reader.EventLogQuery($LogName, [System.Diagnostics.Eventing.Reader.PathType]::LogName, $XPath)
+            $query.ReverseDirection = $true
+            $reader = New-Object System.Diagnostics.Eventing.Reader.EventLogReader($query)
+            $bad = 0
+            while ($list.Count -lt $Max) {
+                $e = $null
+                try { $e = $reader.ReadEvent() } catch { $bad++; if ($bad -gt 100) { break }; continue }
+                if ($null -eq $e) { break }
+                $list.Add($e)
+            }
+        }
+        catch { if ($_.Exception.Message -notmatch 'not found|does not exist|No events') { throw } }
+        finally { if ($reader) { $reader.Dispose() } }
+        return , $list.ToArray()
+    }
+
+    # XPath for "these event IDs (optional) at these levels (optional) in the last N days"
+    function New-EventXPath {
+        param([int[]]$Id, [int[]]$Level, [double]$Days, [string]$Extra = '')
+        $parts = @()
+        if ($Id) { $parts += '(' + (($Id | ForEach-Object { "EventID=$_" }) -join ' or ') + ')' }
+        if ($Level) { $parts += '(' + (($Level | ForEach-Object { "Level=$_" }) -join ' or ') + ')' }
+        if ($Days) { $parts += "TimeCreated[timediff(@SystemTime) <= $([int64]($Days * 86400000))]" }
+        $sys = if ($parts.Count) { "System[$($parts -join ' and ')]" } else { '' }
+        if ($Extra) { if ($sys) { return "*[$sys and $Extra]" } else { return "*[$Extra]" } }
+        if ($sys) { return "*[$sys]" } else { return '*' }
+    }
+
+    # Event message text; rendering can fail for events from uninstalled providers
+    function Get-EventText {
+        param($Rec)
+        try { $m = $Rec.FormatDescription() } catch { $m = $null }
+        if (-not $m) { $m = (@($Rec.Properties | ForEach-Object { "$($_.Value)" }) -join ' | ') }
+        return "$m"
+    }
+
+    # True for public (internet) IPv4 addresses
+    function Test-PublicIp {
+        param([string]$Ip)
+        $Ip = "$Ip" -replace '^::ffff:', ''
+        if ($Ip -notmatch '^(\d{1,3})\.(\d{1,3})\.\d{1,3}\.\d{1,3}$') { return $false }
+        $a = [int]$Matches[1]; $b = [int]$Matches[2]
+        if ($a -in 0, 10, 127 -or $a -ge 224) { return $false }
+        if ($a -eq 172 -and $b -ge 16 -and $b -le 31) { return $false }
+        if ($a -eq 192 -and $b -eq 168) { return $false }
+        if ($a -eq 169 -and $b -eq 254) { return $false }
+        if ($a -eq 100 -and $b -ge 64 -and $b -le 127) { return $false }   # carrier-grade NAT / Tailscale
+        return $true
+    }
+
+    # Walks a folder tree without following junctions; a folder that cannot be read is skipped
+    # instead of aborting the whole walk (Get-ChildItem -Recurse can stop on "Access is denied").
+    function Get-FilesSafe {
+        param([string]$Root, [string[]]$Extensions, [int]$Depth = 4, [datetime]$Since = [datetime]::MinValue, [string]$ExcludeRx = '^$', [int]$Max = 5000)
+        $out = New-Object System.Collections.Generic.List[object]
+        if (-not $Root -or -not [IO.Directory]::Exists($Root)) { return , $out.ToArray() }
+        $stack = New-Object System.Collections.Stack
+        $stack.Push([object[]]@((New-Object IO.DirectoryInfo $Root), 0))
+        while ($stack.Count -and $out.Count -lt $Max) {
+            $item = $stack.Pop(); $dir = $item[0]; $lvl = [int]$item[1]
+            $entries = $null
+            try { $entries = $dir.GetFileSystemInfos() } catch { continue }
+            foreach ($en in $entries) {
+                try {
+                    if ($en.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+                    if ($en -is [IO.DirectoryInfo]) {
+                        if ($lvl -lt $Depth -and $en.FullName -notmatch $ExcludeRx) { $stack.Push([object[]]@($en, ($lvl + 1))) }
+                    }
+                    elseif ((-not $Extensions -or $Extensions -contains $en.Extension.ToLower()) -and $en.LastWriteTime -gt $Since -and $en.FullName -notmatch $ExcludeRx) { $out.Add($en) }
+                }
+                catch {}
+            }
+        }
+        return , $out.ToArray()
+    }
+
+    # Loaded user registry hives (signed-in users only; Painfree never loads hives itself)
+    function Get-UserHives {
+        @(Get-ChildItem Registry::HKEY_USERS -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^S-1-5-21-[\d-]+$' } | ForEach-Object {
+                $name = $_.PSChildName
+                try { $name = (New-Object Security.Principal.SecurityIdentifier $_.PSChildName).Translate([Security.Principal.NTAccount]).Value } catch {}
+                [pscustomobject]@{ Sid = $_.PSChildName; Name = $name; Path = "Registry::HKEY_USERS\$($_.PSChildName)" }
+            })
+    }
+
+    # Signature check that never throws. Returns 'Valid', 'NotSigned', 'HashMismatch', ... or 'Unknown'.
+    $sigCache = @{}
+    function Get-SignatureStatus {
+        param([string]$Path)
+        if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return 'Missing' }
+        if ($sigCache.ContainsKey($Path)) { return $sigCache[$Path] }
+        $st = 'Unknown'
+        try { $sig = Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop; $st = "$($sig.Status)"; if ($st -eq 'Valid' -and $sig.SignerCertificate) { $st = "Valid|$($sig.SignerCertificate.Subject)" } } catch {}
+        $sigCache[$Path] = $st
+        return $st
+    }
+
+    # Folders that normal software rarely runs from, but malware and attackers' tools often do
+    $userWritableRx = '(?i)\\(Users\\[^\\]+\\(AppData|Downloads|Desktop|Documents|Music|Pictures|Videos)|Users\\Public|Windows\\Temp|PerfLogs|\$Recycle\.Bin|ProgramData\\[^\\]+\.(exe|dll|bat|cmd|ps1|vbs|js|hta|scr)$)|^(?i)[a-z]:\\(Temp|Tmp)\\'
 
     #endregion
 
@@ -188,6 +313,14 @@ function Start-Painfree {
     if (-not $isAdmin) {
         Write-Host '  Painfree needs to run as Administrator to read all logs and registry keys.' -ForegroundColor Red
         Write-Host '  Right-click PowerShell, choose "Run as administrator", and run the command again.' -ForegroundColor Red
+        Write-Host ''
+        return
+    }
+
+    $tokenFile = Join-Path $env:ProgramData 'Painfree\upload-token.bin'
+    if ($ClearToken) {
+        if (Test-Path -LiteralPath $tokenFile) { Remove-Item -LiteralPath $tokenFile -Force; Write-Host '  Saved upload token deleted.' -ForegroundColor Green }
+        else { Write-Host '  No saved upload token on this machine.' -ForegroundColor Gray }
         Write-Host ''
         return
     }
@@ -231,10 +364,19 @@ function Start-Painfree {
         'Exchange'           = { $svcNames.ContainsKey('MSExchangeTransport') -or $svcNames.ContainsKey('MSExchangeIS') }
         'WSUS'               = { $svcNames.ContainsKey('WsusService') }
         'Print Server'       = { $svcNames['Spooler'].State -eq 'Running' -and @(Get-CimInstance Win32_Printer | Where-Object Shared).Count -gt 0 }
-        'File Server'        = { @(Get-CimInstance Win32_Share | Where-Object { $_.Type -eq 0 -and $_.Name -notmatch '^(ADMIN|IPC|print|[A-Z])\$$|^(SYSVOL|NETLOGON)$' }).Count -gt 0 }
+        # Workstations often have small app shares (e.g. practice software); only call a server a file server
+        'File Server'        = { $isServer -and @(Get-CimInstance Win32_Share | Where-Object { $_.Type -eq 0 -and $_.Name -notmatch '^(ADMIN|IPC|print|[A-Z])\$$|^(SYSVOL|NETLOGON)$' }).Count -gt 0 }
+        'RDS Session Host'   = { $isServer -and (@(Get-CimInstance Win32_ServerFeature -ErrorAction SilentlyContinue | Where-Object { $_.ID -eq 130 -or $_.Name -match 'Remote Desktop Session Host' }).Count -gt 0) }
+        'RDS Licensing'      = { $svcNames.ContainsKey('TermServLicensing') }
+        'RD Gateway'         = { $svcNames.ContainsKey('TSGateway') }
+        'Certificate Services' = { $svcNames.ContainsKey('CertSvc') }
     }
     foreach ($r in $roleMap.Keys) { if (& $roleMap[$r]) { $PF.Roles.Add($r) } }
     $PF.Info['Detected roles'] = if ($PF.Roles.Count) { $PF.Roles -join ', ' } else { 'None' }
+    # RMM agents usually own patching (they set NoAutoUpdate) and remote access
+    $rmmMap = [ordered]@{ 'Datto RMM' = '^CagService$'; 'NinjaOne' = '^NinjaRMMAgent$'; 'ConnectWise Automate' = '^LTService$'; 'N-able N-sight' = '^Advanced Monitoring Agent$'; 'N-able N-central' = '^Windows Agent Service$'; 'Kaseya VSA' = '^Kaseya Agent'; 'Atera' = '^AteraAgent$'; 'SyncroMSP' = '^Syncro$'; 'Action1' = '^A1Agent$'; 'Intune' = '^IntuneManagementExtension$' }
+    $rmm = @(foreach ($k in $rmmMap.Keys) { if (@($services | Where-Object { $_.Name -match $rmmMap[$k] -or $_.DisplayName -match $rmmMap[$k] }).Count) { $k } })
+    if ($rmm.Count) { $PF.Info['Management agents'] = $rmm -join ', ' }
 
     Write-Host "  $($PF.Info['Operating system'])" -ForegroundColor Gray
     Write-Host "  Roles: $($PF.Info['Detected roles'])" -ForegroundColor Gray
@@ -303,7 +445,8 @@ function Start-Painfree {
             if ($count -gt 0) {
                 $hist = $searcher.QueryHistory(0, [math]::Min($count, 50)) | Where-Object { $_.ResultCode -eq 2 -and $_.Title -notmatch 'Definition|Security Intelligence' } | Sort-Object Date -Descending
                 if ($hist) { $last = @($hist)[0].Date.ToLocalTime() }
-                $failed = @($searcher.QueryHistory(0, [math]::Min($count, 50)) | Where-Object { $_.ResultCode -in 4, 5 -and $_.Date -gt $PF.Start.AddDays(-23) })
+                # Defender intelligence updates (KB2267602) fail harmlessly all the time (0x8024000B, 0x80240016) and retry within hours
+                $failed = @($searcher.QueryHistory(0, [math]::Min($count, 50)) | Where-Object { $_.ResultCode -in 4, 5 -and $_.Date -gt $PF.Start.AddDays(-23) -and $_.Title -notmatch 'KB2267602|Security Intelligence|Definition Update' })
                 if ($failed.Count -gt 0) {
                     Add-Finding -Category 'Updates' -Severity 'Medium' -Title "$($failed.Count) Windows Update installation(s) failed recently" `
                         -Description 'Updates that fail repeatedly leave the machine unpatched and can block later updates.' `
@@ -319,9 +462,25 @@ function Start-Painfree {
             $PF.Info['Last update installed'] = $last.ToString('yyyy-MM-dd')
             $age = ((Get-Date) - $last).Days
             if ($age -gt 60) { $sev = 'High' } elseif ($age -gt 35) { $sev = 'Medium' } else { $sev = $null }
+            # Patch Tuesdays (second Tuesday) in the last year that are at least 7 days old and newer than the last install
+            $missed = @()
+            foreach ($m in 0..12) {
+                $first = (Get-Date -Day 1).Date.AddMonths(-$m)
+                $tue = $first.AddDays((9 - [int]$first.DayOfWeek) % 7).AddDays(7)
+                if ($tue.AddDays(7) -le (Get-Date) -and $last -lt $tue) { $missed += $tue }
+            }
+            $PF['LastUpdate'] = $last
+            if (-not $sev -and $missed.Count) {
+                $pt = $missed[0]
+                Add-Finding -Category 'Updates' -Severity 'Medium' -Title "Latest monthly security update is not installed ($($missed.Count) month$(if ($missed.Count -gt 1) { 's' }) behind)" `
+                    -Description "Microsoft released the $($pt.ToString('MMMM yyyy')) security update on $($pt.ToString('yyyy-MM-dd')). The last update on this machine was installed before that. Attackers start exploiting newly patched flaws within days of release." `
+                    -Evidence "Last successful update: $($last.ToString('yyyy-MM-dd'))   Latest Patch Tuesday: $($pt.ToString('yyyy-MM-dd'))" `
+                    -Fix "Install the latest cumulative update and reboot. If an RMM or WSUS manages patching, check why this device was skipped or failed (device not in the patch policy, failed job, pending reboot blocking installs)." `
+                    -Command 'UsoClient StartInteractiveScan'
+            }
             if ($sev) {
                 Add-Finding -Category 'Updates' -Severity $sev -Title "No Windows updates installed for $age days" `
-                    -Description 'Microsoft releases security updates monthly (second Tuesday). A machine more than a month behind is missing security fixes.' `
+                    -Description "Microsoft releases security updates monthly (second Tuesday). This machine has missed $($missed.Count) of them, so it is open to flaws that attackers already exploit." `
                     -Evidence "Last successful update: $($last.ToString('yyyy-MM-dd'))" `
                     -Fix "Open Settings > Windows Update (or sconfig on Server Core) and install all available updates, then reboot. If updates are managed by WSUS/Intune/RMM, check that this machine is checking in and approved updates are being deployed." `
                     -Command 'UsoClient StartInteractiveScan'
@@ -336,7 +495,12 @@ function Start-Painfree {
                 -Command 'Set-Service -Name wuauserv -StartupType Manual'
         }
         $au = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'
-        if ((Get-RegValue $au 'NoAutoUpdate') -eq 1) {
+        if ((Get-RegValue $au 'NoAutoUpdate') -eq 1 -and $rmm.Count) {
+            Add-Finding -Category 'Updates' -Severity 'Info' -Title "Automatic updates are off; patching is likely managed by $($rmm -join ', ')" `
+                -Description 'RMM tools set NoAutoUpdate so that they control when patches install and when the machine reboots. This is normal, as long as the RMM patch policy covers this machine.' `
+                -Evidence "$au\NoAutoUpdate = 1" -Fix 'Confirm the RMM patch policy includes this device and that its patch status is green. See the "No Windows updates installed" finding if updates are behind.'
+        }
+        elseif ((Get-RegValue $au 'NoAutoUpdate') -eq 1) {
             Add-Finding -Category 'Updates' -Severity 'Medium' -Title 'Automatic updates are turned off by policy' `
                 -Description 'The NoAutoUpdate policy is set, so updates only install when someone runs them manually.' `
                 -Evidence "$au\NoAutoUpdate = 1" `
@@ -427,12 +591,18 @@ function Start-Painfree {
         @{L = 'System'; P = 'User Profile'; I = 1511; S = 'High'; T = 'User logged on with a temporary profile'; F = 'The profile could not be loaded. Check HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList for a .bak duplicate SID key and fix the ProfileImagePath/State values.' }
         @{L = 'Application'; P = 'User Profile'; I = 1511; S = 'High'; T = 'User logged on with a temporary profile'; F = 'Check HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList for a duplicate .bak key and fix it.' }
         @{L = 'Application'; P = 'User Profile'; I = 1530; S = 'Info'; T = 'Registry handles left open at logoff (1530)'; F = 'Normal behaviour; Windows cleans these up. Ignore unless profiles fail to unload.' }
+        @{L = 'Application'; P = 'VSS'; I = 8194; S = 'Medium'; T = 'VSS writers cannot call back to the backup software (VSS 8194, access denied)'; F = "The backup software calls VSS, but the default COM access permissions do not let the writers (running as NETWORK SERVICE) answer. Fix: run dcomcnfg > Component Services > Computers > My Computer > Properties > COM Security > Access Permissions > Edit Default, add NETWORK SERVICE with Local Access allowed. Then run a backup and check 'vssadmin list writers'."; C = 'vssadmin list writers' }
+        @{L = 'Application'; P = 'Perflib'; I = 1023; S = 'Low'; T = 'Performance counter DLL cannot be loaded (Perflib 1023)'; F = 'Usually left over from uninstalled software (often old antivirus). Remove the Performance subkey of the service named in the event, then rebuild the counters with lodctr /R from an elevated prompt in C:\Windows\System32.'; C = 'lodctr /R' }
         @{L = 'Application'; P = 'VSS'; I = 8193; S = 'Medium'; T = 'Volume Shadow Copy error (VSS 8193)'; F = 'Backups and restore points may fail. Run vssadmin list writers to find failed writers and restart the related service.'; C = 'vssadmin list writers' }
         @{L = 'Application'; P = 'VSS'; I = 12289; S = 'Medium'; T = 'Volume Shadow Copy error (VSS 12289)'; F = 'Check vssadmin list writers and vssadmin list providers. Third-party VSS providers from old backup software are a common cause.'; C = 'vssadmin list writers' }
         @{L = 'Application'; P = 'VSS'; I = 13; S = 'Medium'; T = 'Volume Shadow Copy error (VSS 13)'; F = 'Check COM+ and the VSS service; run vssadmin list writers.'; C = 'vssadmin list writers' }
         @{L = 'Application'; P = 'MsiInstaller'; I = 11708; S = 'Low'; T = 'Software installation failed (MsiInstaller 11708)'; F = 'Retry the installation with logging (msiexec /i package.msi /l*v log.txt) and check the log.' }
         @{L = 'Application'; P = 'MSExchangeTransport'; I = 15004; S = 'High'; T = 'Exchange back pressure: resources low (15004)'; F = 'Exchange stopped accepting mail because disk space or memory is low on the transport server. Free disk space on the queue database drive.' }
         @{L = 'Application'; P = 'MSExchangeTransport'; I = 15006; S = 'High'; T = 'Exchange back pressure: disk space critical (15006)'; F = 'Free disk space on the transport queue drive immediately; mail flow is stopped.' }
+        @{L = 'Application'; P = 'APCPBEAgent|PowerChute'; I = 3005; S = 'High'; T = 'UPS is not communicating with PowerChute (APC 3005)'; F = "PowerChute cannot talk to the UPS, so the server will NOT be shut down cleanly when the power fails. Check the APC USB/serial cable (generic cables do not work), confirm an 'American Power Conversion' HID UPS device shows in Device Manager, re-run the PowerChute connection wizard, and run a UPS self-test." }
+        @{L = 'Application'; P = 'APCPBEAgent|PowerChute'; I = 174; S = 'High'; T = 'UPS switched to battery (APC 174)'; F = 'Mains power was lost. Check the site power and the UPS runtime; plan for a generator or longer runtime if outages are frequent.' }
+        @{L = 'System'; P = 'Hyper-V-VmSwitch'; I = 260; S = 'Medium'; T = 'Hyper-V switch VMQ/RSS errors (VmSwitch 260)'; F = "The virtual switch could not move RSS queues between VMQs. This often causes dropped or stalled VM and host traffic. Update the physical NIC driver and firmware from the server vendor. If it persists on a 1 GbE adapter, disable VMQ on that adapter (Disable-NetAdapterVmq)." }
+        @{L = 'System'; P = 'Hyper-V-VmSwitch'; I = 76; S = 'Low'; T = 'Hyper-V switch NIC operations failing (VmSwitch 76)'; F = 'Usually logged while a VM network adapter is being removed or a VM is stopping. Investigate only together with VmSwitch 260 or network drops; update NIC drivers.' }
         @{L = 'Application'; P = 'ESENT'; I = 455; S = 'Low'; T = 'ESENT database log file error (455)'; F = 'Often a missing folder for an app database (e.g. TileDataLayer). Usually harmless; recreate the folder named in the event if an app is failing.' }
         @{L = 'Security'; P = 'Eventlog'; I = 1102; S = 'Medium'; T = 'The Security log was cleared'; F = 'Confirm who cleared the Security log. Unexpected clearing can indicate an attacker covering tracks.' }
         @{L = 'Directory Service'; P = 'NTDS Replication'; I = 2042; S = 'Critical'; T = 'AD replication stopped longer than tombstone lifetime (2042)'; F = 'This DC has not replicated for longer than the tombstone lifetime. Do not force replication; follow Microsoft guidance (usually demote and rebuild the DC).'; R = 'https://learn.microsoft.com/troubleshoot/windows-server/active-directory/replication-error-8614' }
@@ -448,7 +618,52 @@ function Start-Painfree {
         @{L = 'Microsoft-Windows-Windows Defender/Operational'; P = 'Defender'; I = 1118; S = 'High'; T = 'Defender failed to remediate malware'; F = 'Run an offline scan (Start-MpWDOScan) and investigate the file.'; C = 'Start-MpWDOScan' }
         @{L = 'Microsoft-Windows-Windows Defender/Operational'; P = 'Defender'; I = 2001; S = 'Medium'; T = 'Defender signature update failed'; F = 'Check internet/WSUS access and run Update-MpSignature.'; C = 'Update-MpSignature' }
         @{L = 'Microsoft-Windows-Windows Defender/Operational'; P = 'Defender'; I = 5001; S = 'High'; T = 'Defender real-time protection was disabled'; F = 'Turn real-time protection back on unless another antivirus is in use.' }
+        @{L = 'Microsoft-Windows-Windows Defender/Operational'; P = 'Defender'; I = 5007; S = 'Low'; T = 'Defender settings were changed (5007)'; F = 'Check what changed (the event shows the old and new value). Attackers add exclusions or turn protection off before deploying ransomware; changes made by your RMM/Intune policy are normal.' }
+        @{L = 'Microsoft-Windows-Windows Defender/Operational'; P = 'Defender'; I = 5013; S = 'Medium'; T = 'Tamper protection blocked a change to Defender (5013)'; F = 'Something tried to weaken Defender and was blocked. Find the process or script responsible; if it was not an approved admin tool, treat the machine as possibly compromised.' }
+        @{L = 'Microsoft-Windows-Windows Defender/Operational'; P = 'Defender'; I = 1121; S = 'Medium'; T = 'Attack surface reduction rule blocked something (1121)'; F = 'Review the blocked program and path in the event. If it is legitimate, add a targeted ASR exclusion; if not, investigate how it got there.' }
+        @{L = 'Microsoft-Windows-Windows Defender/Operational'; P = 'Defender'; I = 1015; S = 'High'; T = 'Defender detected suspicious behaviour (1015)'; F = 'Review the detection in Windows Security > Protection history and investigate the process tree.' }
+        @{L = 'Application'; P = 'Winlogon'; I = 4005; S = 'High'; T = 'Windows logon process ended unexpectedly - users were disconnected (Winlogon 4005)'; F = 'Usually the machine ran out of memory (look for Resource-Exhaustion 2004 at the same time) or a shell/profile component crashed. On RDS hosts this drops user sessions. Check the commit limit and page file, per-user memory use, and Dynamic Memory settings on the host.' }
+        @{L = 'Application'; P = 'CAPI2'; I = 513; S = 'Low'; T = 'VSS System Writer cannot read a driver''s security settings (CAPI2 513)'; F = 'Usually the mslldp service security descriptor. Backups may skip system state. Run: sc.exe sdshow mslldp, then add (A;;CCLCSWLOCRRC;;;SU) to the descriptor with sc.exe sdset mslldp <descriptor>. Run vssadmin list writers to confirm the System Writer is stable.'; C = 'sc.exe sdshow mslldp' }
+        @{L = 'System'; P = 'TerminalServices-RemoteConnectionManager'; I = 1128; S = 'Medium'; T = 'RD licensing grace period has expired or no licence server (1128)'; F = 'Configure the RD licensing mode and licence server (Group Policy: Use the specified Remote Desktop license servers / Set the Remote Desktop licensing mode) and check the RD Licensing server has CALs installed and activated.' }
+        @{L = 'System'; P = 'TerminalServices-RemoteConnectionManager'; I = 1130; S = 'Medium'; T = 'Remote Desktop licensing mode is not configured (1130)'; F = 'Set the licensing mode (Per User or Per Device) and licence server, or users will be refused after the 120-day grace period.' }
+        @{L = 'System'; P = 'Security-Kerberos'; I = 4; S = 'Medium'; T = 'Kerberos ticket could not be decrypted (KRB_AP_ERR_MODIFIED, Kerberos 4)'; F = 'Usually a duplicate SPN, a stale DNS record pointing at the wrong machine, or a computer account that was reset. Check DNS for the name in the event and run setspn -X to find duplicate SPNs.'; C = 'setspn -X' }
+        @{L = 'System'; P = 'Kerberos-Key-Distribution-Center'; I = 14; S = 'Medium'; T = 'Kerberos encryption type mismatch (KDC 14)'; F = 'An account has no keys for the encryption types requested, usually because RC4 or DES is still in use or the password has not been changed since AES was enabled. Reset the account password and check msDS-SupportedEncryptionTypes.' }
+        @{L = 'System'; P = 'Kerberos-Key-Distribution-Center'; I = 16; S = 'Medium'; T = 'Kerberos encryption type mismatch (KDC 16)'; F = 'See KDC 14. Microsoft is removing RC4 from Kerberos; fix accounts that only have RC4 keys now.' }
+        @{L = 'System'; P = 'Kerberos-Key-Distribution-Center'; I = 27; S = 'Medium'; T = 'Kerberos encryption type mismatch (KDC 27)'; F = 'See KDC 14. Accounts or services that only support RC4/DES will break as Microsoft removes RC4.' }
+        @{L = 'System'; P = 'Kerberos-Key-Distribution-Center'; I = 39; S = 'Medium'; T = 'Certificate logon uses a weak certificate mapping (KDC 39)'; F = 'Certificate-based authentication now requires strong mapping (KB5014754). Reissue the certificates with the SID extension or add explicit strong mappings, or these logons fail.'; R = 'https://support.microsoft.com/topic/kb5014754-certificate-based-authentication-changes-on-windows-domain-controllers-ad2c23b0-15d8-4340-a468-4d4f3b188f16' }
+        @{L = 'System'; P = 'Kerberos-Key-Distribution-Center'; I = 40; S = 'Medium'; T = 'Certificate logon uses a weak certificate mapping (KDC 40)'; F = 'See KDC 39 and KB5014754.'; R = 'https://support.microsoft.com/topic/kb5014754-certificate-based-authentication-changes-on-windows-domain-controllers-ad2c23b0-15d8-4340-a468-4d4f3b188f16' }
+        @{L = 'System'; P = 'Kerberos-Key-Distribution-Center'; I = 41; S = 'Medium'; T = 'Certificate logon uses a weak certificate mapping (KDC 41)'; F = 'See KDC 39 and KB5014754.'; R = 'https://support.microsoft.com/topic/kb5014754-certificate-based-authentication-changes-on-windows-domain-controllers-ad2c23b0-15d8-4340-a468-4d4f3b188f16' }
+        @{L = 'System'; P = 'NETLOGON'; I = 5827; S = 'High'; T = 'Netlogon denied a vulnerable secure channel (5827, Zerologon protection)'; F = 'A machine account tried an insecure Netlogon connection and was blocked. Find the device named in the event and update or replace it; do not add allow-list exceptions unless unavoidable.' }
+        @{L = 'System'; P = 'NETLOGON'; I = 5829; S = 'Medium'; T = 'Vulnerable Netlogon connection allowed by exception (5829)'; F = 'A device is allowed an insecure Netlogon secure channel by Group Policy exception. Update the device and remove the exception.' }
+        @{L = 'System'; P = 'Time-Service'; I = 134; S = 'Low'; T = 'Time service cannot reach its time source (Time-Service 134)'; F = 'Check the NTP peer name resolves and UDP 123 is allowed out. Run w32tm /query /status.'; C = 'w32tm /query /status' }
+        @{L = 'System'; P = 'Time-Service'; I = 36; S = 'Medium'; T = 'Clock has not synchronised for over a day (Time-Service 36)'; F = 'Fix the time source (domain members: domain hierarchy; PDC: external NTP). Kerberos fails when clocks drift more than 5 minutes.' }
     )
+
+    # Known harmless noise: Provider regex, optional Id, optional message regex. Matching events are not reported.
+    $noise = @(
+        @{ P = 'Service Control Manager'; I = 7000, 7001, 7009, 7023, 7031, 7034; M = '_[0-9a-f]{4,8}\b' }   # per-user services (CDPUserSvc_xxxxx etc.) on RDS hosts
+        @{ P = 'Service Control Manager'; I = 7031, 7034, 7023; M = '(?i)uvnc|UltraVNC|Downloaded Maps Manager|Intel\(R\) Audio Service|IntelAudioService|Dropbox Update' }
+        @{ P = 'DistributedCOM'; I = 10010, 10001; M = '(?i)AAD\.BrokerPlugin|ContentDeliveryManager|Windows\.SecurityCenter|ShellExperienceHost|StartMenuExperienceHost' }
+        @{ P = '^VSS$'; I = 13, 8193; M = '0x8007045b' }   # "system shutdown is in progress": nightly power-off
+        @{ P = '^Netwtw\d+$'; I = 5010 }
+        @{ P = '^Perflib$'; I = 1005, 1008 }
+        @{ P = 'Universal Print'; I = 1 }
+        @{ P = 'DeviceAssociationService'; I = 3503 }
+        @{ P = '^Service1$'; I = 0 }
+        @{ P = '.'; M = '(?i)Datto AV is not installed|All pipe instances are busy' }
+        @{ P = 'Firewall'; I = 2042 }
+        @{ P = 'Kernel-PnP'; I = 219; M = '(?i)WUDFRd' }
+    )
+    function Test-Noise {
+        param($Rec)
+        foreach ($n in $noise) {
+            if ($Rec.ProviderName -notmatch $n.P) { continue }
+            if ($null -ne $n.I -and @($n.I) -notcontains $Rec.Id) { continue }
+            if (-not $n.M) { return $true }
+            if ((Get-EventText $Rec) -match $n.M) { return $true }
+        }
+        return $false
+    }
     $kbIndex = @{}
     foreach ($k in $kb) { $kbIndex["$($k.L)|$($k.I)"] = @($kbIndex["$($k.L)|$($k.I)"]) + $k | Where-Object { $_ } }
 
@@ -457,8 +672,13 @@ function Start-Painfree {
     if ($PF.Roles -contains 'DNS Server') { $logs += 'DNS Server' }
 
     Invoke-Check 'Event logs (errors and known issues)' {
+        # Mounted VHDs (FSLogix profile containers, App Volumes) show up as disks; their "disk errors" mean the file share went away
+        $vhds = @(Get-Disk -ErrorAction SilentlyContinue | Where-Object { "$($_.BusType)" -match 'File Backed|Virtual' -and $_.FriendlyName -match 'Msft Virtual Disk' })
         foreach ($log in $logs) {
-            $events = @(Get-WinEvent -FilterHashtable @{ LogName = $log; Level = 1, 2, 3; StartTime = $PF.Start } -MaxEvents 20000 -ErrorAction SilentlyContinue)
+          # Each log is handled on its own so that a missing or unreadable log cannot stop the others
+          try {
+            if (-not (Get-WinEvent -ListLog $log -ErrorAction SilentlyContinue)) { continue }
+            $events = Get-EventsSafe -LogName $log -XPath (New-EventXPath -Level 1, 2, 3 -Days $Days)
             if (-not $events.Count) { continue }
             $groups = @{}
             $crashes = @{}
@@ -466,6 +686,7 @@ function Start-Painfree {
                 $known = $null
                 foreach ($k in @($kbIndex["$log|$($e.Id)"])) { if ($k -and $e.ProviderName -match $k.P) { $known = $k; break } }
                 if (-not $known -and $e.Level -eq 3) { continue }
+                if (Test-Noise $e) { continue }
                 # Application crashes and hangs are grouped by program instead
                 if ($log -eq 'Application' -and $e.Id -in 1000, 1002 -and $e.ProviderName -match 'Application (Error|Hang)') {
                     $app = "$($e.Properties[0].Value)"
@@ -484,13 +705,18 @@ function Start-Painfree {
                 $g = $groups[$key]
                 $e = $g.First
                 $samples = foreach ($s in $g.Samples) {
-                    $msg = "$($s.Message)" -replace '\s+', ' '
+                    $msg = (Get-EventText $s) -replace '\s+', ' '
                     if ($msg.Length -gt 400) { $msg = $msg.Substring(0, 400) + '...' }
                     '{0:yyyy-MM-dd HH:mm}  {1}' -f $s.TimeCreated, $msg
                 }
                 $ev = @("Log: $log   Source: $($e.ProviderName)   Event ID: $($e.Id)   Occurrences: $($g.Count)   Last: $($g.Last.ToString('yyyy-MM-dd HH:mm'))") + $samples
+                $PF.Events["$($e.ProviderName)|$($e.Id)"] = $g.Count
                 if ($g.Known) {
-                    $k = $g.Known
+                    $k = $g.Known.Clone()
+                    if ($vhds.Count -and $e.Id -in 51, 153, 140, 137, 157, 129 -and $e.ProviderName -match 'disk|Ntfs|stor') {
+                        $k.S = 'Medium'
+                        $k.F = "This machine has $($vhds.Count) mounted virtual disk(s) (FSLogix profile containers or similar) stored on a network share. Errors on those disks usually mean the share or network dropped out, not that a physical disk is failing. Check which disk number the event names (Get-Disk), the file server hosting the VHDX files, and the network/SMB connection to it.`n`nIf the event names a physical disk: $($k.F)"
+                    }
                     Add-Finding -Category 'Event logs' -Severity $k.S -Title "$($k.T) - $($g.Count)x" -Description "Seen $($g.Count) time(s) in the $log log in the last $Days days." `
                         -Evidence $ev -Fix $k.F -Command $(if ($k.C) { $k.C } else { '' }) -Reference $(if ($k.R) { $k.R } else { "https://www.google.com/search?q=event+id+$($e.Id)+$([uri]::EscapeDataString($e.ProviderName))" })
                 }
@@ -513,23 +739,163 @@ function Start-Painfree {
                     -Evidence @("Program: $($c.App)", "Faulting module: $($c.Module)", "Last: $($c.Last.ToString('yyyy-MM-dd HH:mm'))") `
                     -Fix "Update the program to the latest version or repair/reinstall it. If the faulting module is a third-party DLL (shell extensions, AV, overlays), update or remove that software. If the module is ntdll.dll or KERNELBASE.dll the fault is in the program itself."
             }
+          }
+          catch { $PF.Errors.Add([pscustomobject]@{ Check = "Event log '$log'"; Error = ($_.Exception.Message -split "`r?`n")[0] }) }
         }
     }
 
-    Invoke-Check 'Failed logons (Security log)' {
-        $fails = @(Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4625; StartTime = (Get-Date).AddDays(-[math]::Min($Days, 7)) } -MaxEvents 20000 -ErrorAction SilentlyContinue)
-        if ($fails.Count -ge 50) {
+    Invoke-Check 'Failed logons and password guessing' {
+        $win = [math]::Min($Days, 7)
+        $fails = Get-EventsSafe -LogName 'Security' -XPath (New-EventXPath -Id 4625 -Days $win)
+        # RDP with NLA logs 4625 without an address; the RDP log has the real client IP
+        $rdpFails = Get-EventsSafe -LogName 'Microsoft-Windows-RemoteDesktopServices-RdpCoreTS/Operational' -XPath (New-EventXPath -Id 140 -Days $win)
+        $rdpIps = @($rdpFails | ForEach-Object { $t = Get-EventText $_; if ($t -match '(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})') { $Matches[1] } })
+        if ($fails.Count -ge 50 -or $rdpIps.Count -ge 50) {
             $byAcct = $fails | Group-Object { "$($_.Properties[6].Value)\$($_.Properties[5].Value)" } | Sort-Object Count -Descending | Select-Object -First 10
             $bySrc = $fails | Group-Object { "$($_.Properties[19].Value)" } | Sort-Object Count -Descending | Select-Object -First 10
-            $sev = if ($fails.Count -ge 1000) { 'High' } else { 'Medium' }
-            Add-Finding -Category 'Security' -Severity $sev -Title "$($fails.Count) failed logon attempts" `
-                -Description 'Many failed logons can mean a password-guessing attack (often RDP or SMB exposed to the internet), or a service or mapped drive still using an old password.' `
-                -Evidence (@('Top accounts:') + ($byAcct | ForEach-Object { "  $($_.Count)  $($_.Name)" }) + 'Top source addresses:' + ($bySrc | ForEach-Object { "  $($_.Count)  $(if ($_.Name -and $_.Name -ne '-') { $_.Name } else { '(local)' })" })) `
-                -Fix "1. If source addresses are public IPs, do not expose RDP/SMB to the internet; use a VPN or RD Gateway and enable account lockout.`n2. If the source is internal, check that machine for services, scheduled tasks or mapped drives using an old password.`n3. Make sure an account lockout policy is in place."
+            $byRdp = $rdpIps | Group-Object | Sort-Object Count -Descending | Select-Object -First 10
+            $public = @(@($fails | ForEach-Object { "$($_.Properties[19].Value)" }) + $rdpIps | Where-Object { Test-PublicIp $_ } | Select-Object -Unique)
+            $PF['PublicAttackers'] = $public
+            $total = [math]::Max($fails.Count, $rdpIps.Count)
+            $sev = if ($total -ge 1000 -or $public.Count) { 'High' } else { 'Medium' }
+            $ev = @("Failed logons (4625) in the last $win days: $($fails.Count)", 'Top accounts tried:') + ($byAcct | ForEach-Object { "  $($_.Count)  $($_.Name)" }) +
+                'Top source addresses (Security log):' + ($bySrc | ForEach-Object { "  $($_.Count)  $(if ($_.Name -and $_.Name -ne '-') { $_.Name } else { 'not logged (usually RDP with NLA - see RDP list)' })" })
+            if ($byRdp) { $ev += "Failed RDP connections by client address (RdpCoreTS 140): $($rdpIps.Count)"; $ev += ($byRdp | ForEach-Object { "  $($_.Count)  $($_.Name)$(if (Test-PublicIp $_.Name) { '  (internet)' })" }) }
+            Add-Finding -Category 'Security' -Severity $sev -Title "$total failed logon attempts$(if ($public.Count) { " including $($public.Count) internet address(es)" })" `
+                -Description 'Many failed logons mean a password-guessing attack (RDP or SMB reachable from the internet is the usual cause, and the top ransomware entry point), or a service, task or mapped drive still using an old password.' `
+                -Evidence $ev `
+                -Fix "1. If any source is an internet address, close RDP/SMB to the internet now: put RDP behind a VPN or RD Gateway with MFA, and remove port forwards on the router/firewall.`n2. Check the accounts being tried exist and have strong, unique passwords; rename or disable the built-in Administrator if it is targeted.`n3. If the source is internal, check that machine for services, scheduled tasks or mapped drives using an old password (or for malware spreading).`n4. Make sure an account lockout policy is in place." `
+                -Command 'Get-NetFirewallRule -DisplayGroup "Remote Desktop" | Get-NetFirewallAddressFilter'
+        }
+        # Lockout policy (local accounts, or the domain policy when run on a DC)
+        if ($isDC -or -not $cs.PartOfDomain) {
+            $na = (& net accounts 2>$null) -join "`n"
+            if ($na -match '(?im)^Lockout threshold:\s*(\S+)' -and $Matches[1] -match '^(Never|0)$') {
+                Add-Finding -Category 'Security' -Severity $(if ($fails.Count -ge 50) { 'High' } else { 'Medium' }) -Title "No account lockout policy$(if ($isDC) { ' for the domain' })" `
+                    -Description 'Without lockout, attackers can guess passwords forever. Microsoft''s baseline is 10 bad attempts with a 10-15 minute lockout.' `
+                    -Evidence ($na -split "`n" | Where-Object { $_ -match 'Lockout' }) `
+                    -Fix $(if ($isDC) { 'Set Account Lockout Policy in the Default Domain Policy: threshold 10, duration 15 minutes, reset after 15 minutes.' } else { 'Set Account Lockout Policy in Local Security Policy (secpol.msc), or use the command below.' }) `
+                    -Command $(if ($isDC) { 'Set-ADDefaultDomainPasswordPolicy -Identity (Get-ADDomain) -LockoutThreshold 10 -LockoutDuration 00:15:00 -LockoutObservationWindow 00:15:00' } else { 'net accounts /lockoutthreshold:10 /lockoutduration:15 /lockoutwindow:15' })
+            }
+        }
+    }
+
+    Invoke-Check 'Remote logons from the internet' {
+        # Successful RDP logons (type 10) and network logons (type 3) whose client address is public
+        $ok = Get-EventsSafe -LogName 'Security' -XPath (New-EventXPath -Id 4624 -Days $Days -Extra "EventData[Data[@Name='LogonType']='10' or Data[@Name='LogonType']='3']") -Max 20000
+        $pub = @($ok | Where-Object { Test-PublicIp "$($_.Properties[18].Value)" })
+        # Exchange/IIS servers legitimately see type 3 logons from the internet (OWA, ActiveSync)
+        if ($PF.Roles -contains 'Exchange' -or $PF.Roles -contains 'RD Gateway') { $pub = @($pub | Where-Object { "$($_.Properties[8].Value)" -eq '10' }) }
+        if ($pub.Count) {
+            $rows = $pub | Group-Object { "$($_.Properties[6].Value)\$($_.Properties[5].Value) from $($_.Properties[18].Value) (type $($_.Properties[8].Value))" } | Sort-Object Count -Descending | Select-Object -First 20
+            $lastSeen = ($pub | Sort-Object TimeCreated -Descending | Select-Object -First 1).TimeCreated
+            $alsoGuessing = @($pub | Where-Object { $PF['PublicAttackers'] -contains "$($_.Properties[18].Value)" }).Count
+            Add-Finding -Category 'Signs of compromise' -Severity $(if ($alsoGuessing) { 'Critical' } else { 'High' }) -Title "$($pub.Count) successful logon(s) from internet addresses" `
+                -Description "Accounts logged on to this machine directly from the internet (type 10 = Remote Desktop, type 3 = network/SMB). Unless these are your own staff connecting through a known public IP, someone outside has working credentials.$(if ($alsoGuessing) { ' Some of these addresses were also guessing passwords, which strongly suggests a break-in.' })" `
+                -Evidence (@("Most recent: $($lastSeen.ToString('yyyy-MM-dd HH:mm'))") + ($rows | ForEach-Object { "  $($_.Count)x  $($_.Name)" })) `
+                -Fix "1. Check each address (whois / your office IPs). If any is unknown, treat this as an incident: disconnect the machine from the internet, reset the passwords of the accounts listed (and krbtgt twice on a domain), and check for new accounts, services, scheduled tasks and remote-access tools (see the other findings).`n2. Close direct RDP/SMB access from the internet; use a VPN or RD Gateway with MFA.`n3. Contact your incident response provider or cyber insurer if data may have been accessed."
+        }
+    }
+
+    Invoke-Check 'Account and audit changes (Security log)' {
+        $ev = Get-EventsSafe -LogName 'Security' -XPath (New-EventXPath -Id 4720, 4728, 4732, 4756, 4719, 1102 -Days ([math]::Max($Days, 14)))
+        $adminGroups = '(?i)^(Administrators|Domain Admins|Enterprise Admins|Schema Admins|Backup Operators|Account Operators|Server Operators|Print Operators|DnsAdmins|Group Policy Creator Owners|Remote Desktop Users|Remote Management Users|Hyper-V Administrators|Event Log Readers)$'
+        $created = @(); $added = @(); $audit = @(); $cleared = @()
+        foreach ($e in $ev) {
+            $t = $e.TimeCreated.ToString('yyyy-MM-dd HH:mm')
+            switch ($e.Id) {
+                4720 { $created += "$t  user '$($e.Properties[1].Value)\$($e.Properties[0].Value)' created by $($e.Properties[5].Value)\$($e.Properties[4].Value)" }
+                { $_ -in 4728, 4732, 4756 } {
+                    $grp = "$($e.Properties[2].Value)"
+                    if ($grp -match $adminGroups) {
+                        $member = "$($e.Properties[0].Value)"
+                        if (-not $member -or $member -eq '-') { try { $member = (New-Object Security.Principal.SecurityIdentifier "$($e.Properties[1].Value)").Translate([Security.Principal.NTAccount]).Value } catch { $member = "$($e.Properties[1].Value)" } }
+                        $added += "$t  $member added to '$grp' by $($e.Properties[7].Value)\$($e.Properties[6].Value)"
+                    }
+                }
+                4719 { $audit += "$t  audit policy changed by $($e.Properties[2].Value)\$($e.Properties[1].Value)" }
+                1102 { $cleared += "$t  Security log cleared by $($e.Properties[2].Value)\$($e.Properties[1].Value)" }
+            }
+        }
+        if ($added.Count) {
+            Add-Finding -Category 'Signs of compromise' -Severity 'High' -Title "$($added.Count) account(s) added to admin or remote-access groups recently" `
+                -Description 'Adding accounts to privileged groups is a standard attacker step after breaking in. Confirm each change was made on purpose by your team.' `
+                -Evidence $added -Fix 'For any change you cannot explain: remove the account from the group, disable it, reset the password of the account that made the change, and investigate that account''s recent logons.' -Command 'Remove-LocalGroupMember -Group "Administrators" -Member "<account>"'
+        }
+        if ($created.Count) {
+            Add-Finding -Category 'Security' -Severity $(if ($created.Count -ge 5) { 'Medium' } else { 'Low' }) -Title "$($created.Count) user account(s) created recently" `
+                -Description 'New accounts are normal during onboarding, but unexpected ones are a common way for attackers to keep access.' -Evidence $created -Fix 'Confirm each new account belongs to a real person or service; disable any you cannot explain.'
+        }
+        if ($cleared.Count -or $audit.Count) {
+            Add-Finding -Category 'Signs of compromise' -Severity 'High' -Title 'Security log was cleared or audit policy changed' `
+                -Description 'Clearing the Security log or switching auditing off destroys the evidence of what happened on this machine. It is rarely needed and is a classic attacker clean-up step.' `
+                -Evidence (@($cleared) + @($audit)) -Fix 'Ask whoever is listed why. If nobody can explain it, treat the machine as compromised and check the other Signs of compromise findings. Forward logs to a central store (SIEM/RMM) so local clearing cannot hide activity.'
         }
     }
 
     #endregion
+
+    Invoke-Check 'Power protection (UPS)' {
+        $kp41 = 0; $ups = 0
+        foreach ($k in $PF.Events.Keys) {
+            if ($k -match 'Kernel-Power\|41$') { $kp41 += $PF.Events[$k] }
+            if ($k -match '(APCPBEAgent|PowerChute)\|3005$') { $ups += $PF.Events[$k] }
+        }
+        $upsSoftware = @($services | Where-Object { $_.Name -match 'APC|PowerChute|PBEAgent|Eaton|IPP|IPM|CyberPower|PowerPanel|upsmon|NUT' -or $_.DisplayName -match 'PowerChute|UPS|Intelligent Power' })
+        if ($kp41 -gt 0 -and $ups -gt 0) {
+            Add-Finding -Category 'Power' -Severity 'High' -Title "Server lost power $kp41 time(s) while the UPS was not communicating" `
+                -Description 'Unexpected restarts happened at the same time as the UPS software reported it could not reach the UPS. The server and its VMs or databases are not protected from power cuts.' `
+                -Evidence @("Kernel-Power 41 events: $kp41", "PowerChute 'Communication Not Established' events: $ups") `
+                -Fix "1. Find out what happened at those times (power cut, breaker, maintenance).`n2. Fix the UPS-to-server connection (vendor USB/serial cable, reinstall or reconfigure the agent) until the UPS software shows battery charge and runtime.`n3. Run a UPS self-test and check the battery age.`n4. Set a safe shutdown threshold, and on Hyper-V hosts set VM Automatic Stop Action to Shut Down or Save."
+        }
+        elseif ($kp41 -gt 0 -and $isServer -and -not $upsSoftware.Count) {
+            Add-Finding -Category 'Power' -Severity 'Medium' -Title "Server lost power $kp41 time(s) and no UPS shutdown software was found" `
+                -Description 'Unexpected restarts were logged and no UPS agent (APC PowerChute, Eaton IPP, CyberPower PowerPanel and similar) is installed, so the server cannot shut down cleanly on battery.' `
+                -Evidence "Kernel-Power 41 events: $kp41" -Fix 'Connect the server to a UPS and install its shutdown agent, or configure network shutdown from the UPS management card.'
+        }
+    }
+
+    Invoke-Check 'Newly installed services' {
+        # Attackers (and tools like PsExec) install services to run code as SYSTEM and to keep access
+        $ev = Get-EventsSafe -LogName 'System' -XPath (New-EventXPath -Id 7045 -Days ([math]::Max($Days, 14)))
+        $susRx = '(?i)(cmd(\.exe)?\s*/c|powershell|pwsh|mshta|rundll32|regsvr32|wscript|cscript|certutil|bitsadmin|-enc(odedcommand)?\s|frombase64|\\\\[^\\]+\\(ADMIN|C)\$|%COMSPEC%|\\AppData\\|\\Temp\\|\\Users\\Public\\|\\PerfLogs\\|\\ProgramData\\[^\\]+\.exe)'
+        $remoteRx = '(?i)ScreenConnect|AnyDesk|TeamViewer|Splashtop|RustDesk|Atera|SimpleHelp|NetSupport|MeshAgent|Action1|Level\b|Tactical|ZohoAssist|GoTo|LogMeIn|RemotePC|DWAgent|DameWare|Supremo|UltraViewer|ToDesk|Radmin|PDQ|PsExe'
+        $sus = @(); $remote = @(); $all = @()
+        foreach ($e in $ev) {
+            $name = "$($e.Properties[0].Value)"; $img = "$($e.Properties[1].Value)"; $acct = "$($e.Properties[4].Value)"
+            $line = '{0:yyyy-MM-dd HH:mm}  {1}  [{2}]  {3}' -f $e.TimeCreated, $name, $acct, $img
+            $all += $line
+            if ($img -match $susRx) { $sus += $line }
+            elseif ("$name $img" -match $remoteRx) { $remote += $line }
+        }
+        if ($sus.Count) {
+            Add-Finding -Category 'Signs of compromise' -Severity 'High' -Title "$($sus.Count) suspicious service(s) installed recently" `
+                -Description 'These services run a command shell, script host or a program from a temporary or user folder, or otherwise look like remote-execution tooling. That is how ransomware operators and remote-execution tools (PsExec, Impacket, Cobalt Strike) run code as SYSTEM.' `
+                -Evidence $sus -Fix "1. Check whether an admin or your RMM installed each one at that time.`n2. If not, isolate the machine from the network, keep the evidence (do not wipe yet), and start incident response: look for other machines with the same service name and reset admin passwords." `
+                -Command 'Get-CimInstance Win32_Service | Where-Object Name -eq "<name>" | Format-List *'
+        }
+        if ($remote.Count) {
+            Add-Finding -Category 'Security' -Severity 'Medium' -Title "Remote access software installed recently ($($remote.Count))" `
+                -Description 'Attackers install legitimate remote-support tools (ScreenConnect, AnyDesk, Atera, SimpleHelp, RustDesk and others) because antivirus trusts them. Make sure each install was yours.' `
+                -Evidence $remote -Fix 'Confirm each tool was installed by your team and is connected to your own account/tenant. Uninstall anything unexpected and look at who logged on at that time.'
+        }
+    }
+
+    Invoke-Check 'CPU stability (Intel 13th/14th gen)' {
+        $name = "$($cpu[0].Name)"
+        if ($name -notmatch '(?i)Core\(TM\) i[3579]-1[34]\d{3}|Core i[3579]-1[34]\d{3}') { return }
+        $crashSigns = 0
+        foreach ($k in $PF.Events.Keys) { if ($k -match 'WHEA-Logger\|(1|18|19)$|Kernel-Power\|41$|BugCheck\|1001$') { $crashSigns += $PF.Events[$k] } }
+        $biosDate = $bios.ReleaseDate
+        $oldBios = $biosDate -and $biosDate -lt [datetime]'2024-09-01'
+        if ($crashSigns -or $oldBios) {
+            Add-Finding -Category 'Hardware' -Severity $(if ($crashSigns) { 'High' } else { 'Medium' }) -Title "Intel 13th/14th gen CPU$(if ($crashSigns) { ' with crashes or hardware errors' } else { ' on a BIOS without the stability fix' })" `
+                -Description 'Intel 13th and 14th generation desktop CPUs (Raptor Lake) can degrade from excessive voltage, causing random crashes, WHEA errors and application faults. Intel''s microcode 0x12B (BIOS updates from about September 2024) stops further damage but does not repair a CPU that is already unstable.' `
+                -Evidence @("CPU: $name", "BIOS: $($bios.SMBIOSBIOSVersion) dated $(if ($biosDate) { $biosDate.ToString('yyyy-MM-dd') } else { 'unknown' })", "WHEA / unexpected restart / bugcheck events in scan window: $crashSigns") `
+                -Fix "1. Update the BIOS to the latest version from the PC or motherboard maker (it includes Intel microcode 0x12B or later).`n2. If crashes continue after the update, the CPU is probably already degraded: claim a warranty replacement (Intel extended the warranty for these CPUs).`n3. Run the Intel Processor Diagnostic Tool to support the claim." `
+                -Reference 'https://www.google.com/search?q=Intel+13th+14th+gen+instability+microcode+0x12B'
+        }
+    }
 
     #region ---------- Hardware, disks and performance ----------
 
@@ -593,7 +959,18 @@ function Start-Painfree {
         $free = [double]$os.FreePhysicalMemory * 1KB
         $usedPct = [math]::Round((1 - $free / $total) * 100)
         $top = Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 8 | ForEach-Object { '{0,-30} {1,10}' -f $_.ProcessName, (Format-Size $_.WorkingSet64) }
-        if ($usedPct -ge 90) {
+        $vmMem = 0
+        if ($PF.Roles -contains 'Hyper-V') { $vmMem = [double](@(Get-VM -ErrorAction SilentlyContinue) | Measure-Object MemoryAssigned -Sum).Sum }
+        if ($vmMem -gt 0) {
+            # On a Hyper-V host most RAM is handed to VMs on purpose; judge only what is left for the host
+            $PF.Info['Memory'] = "$(Format-Size $total) ($(Format-Size $vmMem) assigned to running VMs)"
+            if ($free -lt 2GB) {
+                Add-Finding -Category 'Performance' -Severity 'Medium' -Title "Hyper-V host has only $(Format-Size $free) of free memory" -Description 'Running VMs use most of the RAM and the host itself is nearly out. New VMs or restarts may fail to start, and the host may page heavily.' `
+                    -Evidence (@("Total $(Format-Size $total), assigned to VMs $(Format-Size $vmMem), free $(Format-Size $free)", 'Top host processes by memory:') + $top) `
+                    -Fix 'Reduce the startup/maximum memory of some VMs, use dynamic memory, or add RAM. Keep at least 4 GB free for the host.' -Command "Get-VM | Select-Object Name, State, @{n='AssignedGB';e={[math]::Round(`$_.MemoryAssigned/1GB,1)}}, DynamicMemoryEnabled"
+            }
+        }
+        elseif ($usedPct -ge 90) {
             Add-Finding -Category 'Performance' -Severity 'Medium' -Title "Memory is $usedPct% used" -Description 'The system is close to running out of physical memory, which causes heavy paging and slowness.' `
                 -Evidence (@("$(Format-Size ($total - $free)) used of $(Format-Size $total)", 'Top processes by memory:') + $top) `
                 -Fix 'Close or fix the processes using the most memory, check for memory leaks (memory growing over days), or add RAM. On SQL/Exchange servers, high usage can be normal; set max server memory instead.'
@@ -611,12 +988,15 @@ function Start-Painfree {
             Add-Finding -Category 'Performance' -Severity 'Medium' -Title "CPU is busy ($avg% during the scan)" -Description 'Sustained high CPU makes the machine slow.' `
                 -Evidence (@('Processes with most CPU time since start:') + $cpuTop) -Fix 'Check Task Manager / Resource Monitor for the busy process. Common causes: AV scans, Windows Update, search indexing, runaway applications.'
         }
-        $pf = @(Get-CimInstance Win32_PageFileUsage)
-        if (-not $pf.Count -and -not $cs.AutomaticManagedPagefile) {
+        # Not $pf: PowerShell names are case-insensitive and $pf would overwrite $PF (the findings store)
+        $pageFiles = @(Get-CimInstance Win32_PageFileUsage)
+        $PF.Info['Page file'] = if ($cs.AutomaticManagedPagefile) { 'Managed by Windows' } elseif ($pageFiles.Count) { ($pageFiles | ForEach-Object { "$($_.Name) $($_.AllocatedBaseSize) MB (peak $($_.PeakUsage) MB)" }) -join ', ' } else { 'None' }
+        if ($os.TotalVirtualMemorySize) { $PF.Info['Commit limit'] = "$(Format-Size ([double]$os.TotalVirtualMemorySize * 1KB)) ($(Format-Size ([double]$os.FreeVirtualMemory * 1KB)) free)" }
+        if (-not $pageFiles.Count -and -not $cs.AutomaticManagedPagefile) {
             Add-Finding -Category 'Performance' -Severity 'Medium' -Title 'No page file configured' -Description 'Without a page file Windows cannot write crash dumps and applications can fail with out-of-memory errors even when RAM is free.' `
                 -Evidence 'Win32_PageFileUsage returned nothing' -Fix 'Enable "Automatically manage paging file size" in System Properties > Advanced > Performance > Virtual memory.'
         }
-        foreach ($p in $pf) {
+        foreach ($p in $pageFiles) {
             if ($p.AllocatedBaseSize -gt 0 -and $p.PeakUsage / $p.AllocatedBaseSize -ge 0.85) {
                 Add-Finding -Category 'Performance' -Severity 'Medium' -Title 'Page file has been nearly full' -Description 'Peak page file use reached its limit, which leads to out-of-memory errors.' `
                     -Evidence "$($p.Name): peak $($p.PeakUsage) MB of $($p.AllocatedBaseSize) MB" -Fix 'Let Windows manage the page file size, increase it, or add RAM.'
@@ -676,9 +1056,10 @@ function Start-Painfree {
 
     Invoke-Check 'Automatic services not running' {
         # Services that are set to Automatic but stop by design
-        $ignore = 'gupdate|gupdatem|edgeupdate|edgeupdatem|MicrosoftEdgeElevationService|GoogleUpdater|sppsvc|RemoteRegistry|MapsBroker|tiledatamodelsvc|CDPSvc|ShellHWDetection|WbioSrvc|TrustedInstaller|stisvc|BITS|wuauserv|UsoSvc|DoSvc|WaaSMedicSvc|clr_optimization|NetTcpPortSharing|sedsvc|AGMService|AGSService|OneSyncSvc|CDPUserSvc|WpnUserService|Intel\(R\) TPM|SysMain|Dnscache|IaasVmProvider|DPS|WinDefend|MsMpSvc|Sense|wscsvc|gpsvc|tzautoupdate|CertPropSvc|AdobeARMservice|ClickToRunSvc|VSStandardCollectorService|ssh-agent|osrss|SgrmBroker|WSearch|cbdhsvc|camsvc|InventorySvc|DcpSvc'
+        $ignore = 'gupdate|gupdatem|edgeupdate|edgeupdatem|MicrosoftEdgeElevationService|GoogleUpdater|sppsvc|RemoteRegistry|MapsBroker|tiledatamodelsvc|CDPSvc|ShellHWDetection|WbioSrvc|TrustedInstaller|stisvc|BITS|wuauserv|UsoSvc|DoSvc|WaaSMedicSvc|clr_optimization|NetTcpPortSharing|sedsvc|AGMService|AGSService|OneSyncSvc|CDPUserSvc|WpnUserService|Intel\(R\) TPM|SysMain|Dnscache|IaasVmProvider|DPS|WinDefend|MsMpSvc|Sense|wscsvc|gpsvc|tzautoupdate|CertPropSvc|AdobeARMservice|ClickToRunSvc|VSStandardCollectorService|ssh-agent|osrss|SgrmBroker|WSearch|cbdhsvc|camsvc|InventorySvc|DcpSvc|uvnc_service|IntelAudioService|dbupdate|dbupdatem|DropboxUpdate|MozillaMaintenance|brave|BraveElevationService'
         $stopped = @($services | Where-Object {
                 $_.StartMode -eq 'Auto' -and $_.State -ne 'Running' -and $_.Name -notmatch "^($ignore)" -and -not $_.DelayedAutoStart -and
+                -not ($_.ExitCode -eq 0 -and "$($_.Name) $($_.DisplayName)" -match '(?i)updat') -and
                 -not (Test-Path "HKLM:\SYSTEM\CurrentControlSet\Services\$($_.Name)\TriggerInfo")
             })
         $critical = 'MSSQL|SQLAgent|MSExchange|W3SVC|WAS|NTDS|DNS|DHCPServer|Netlogon|LanmanServer|LanmanWorkstation|vmms|Spooler|EventLog|Winmgmt|DFSR|IsmServ|kdc|W32Time|WsusService|Veeam|BackupExec'
@@ -723,7 +1104,7 @@ function Start-Painfree {
     }
 
     Invoke-Check 'Scheduled tasks' {
-        $okCodes = 0, 267008, 267009, 267011, 267012, 267014, 267045, 1, 2147750687
+        $okCodes = 0, 1056, 267008, 267009, 267011, 267012, 267014, 267045, 1, 2147750687, 2147806798, 2147806724   # 0x8004EE4E / 0x8004EE04 = OneDrive tasks with nobody signed in
         $tasks = @(Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.State -ne 'Disabled' -and $_.TaskPath -notlike '\Microsoft\*' })
         $failed = @(); $broken = @()
         foreach ($t in $tasks) {
@@ -853,6 +1234,220 @@ function Start-Painfree {
 
     #endregion
 
+    #region ---------- Signs of compromise ----------
+
+    $userHives = Get-UserHives
+
+    Invoke-Check 'Fake "verify you are human" commands (ClickFix)' {
+        # ClickFix/FileFix lures make the victim paste a command into Win+R; Windows keeps it in RunMRU
+        # A bare "powershell" or "cmd" typed into Win+R is normal admin use; flag only commands that download, hide or decode
+        $rx = '(?i)((powershell|pwsh)(\.exe)?\s+.*(-e(nc|ncodedcommand)?\s|-c(ommand)?\s|iex|invoke-|https?:|hidden|bypass|\||;)|mshta|curl(\.exe)?\s|wget\s|bitsadmin|certutil|conhost(\.exe)?\s+.*(--headless|powershell|cmd)|(wscript|cscript)(\.exe)?\s|finger(\.exe)?\s|msiexec.*https?:|rundll32.*(https?:|\\\\|javascript)|regsvr32.*(https?:|/i:)|cmd(\.exe)?\s+/c\s+.*(https?:|curl|powershell|start\s+/min))'
+        $hits = @()
+        foreach ($h in $userHives) {
+            $k = Get-ItemProperty -LiteralPath "$($h.Path)\Software\Microsoft\Windows\CurrentVersion\Explorer\RunMRU" -ErrorAction SilentlyContinue
+            if (-not $k) { continue }
+            foreach ($p in $k.PSObject.Properties) {
+                if ($p.Name -notmatch '^[a-z]$') { continue }
+                $v = ("$($p.Value)" -replace '\\1$', '')
+                if ($v -match $rx -and $v -notmatch '(?i)painfree') { $hits += "$($h.Name): $(if ($v.Length -gt 220) { $v.Substring(0, 220) + '...' } else { $v })" }
+            }
+        }
+        if ($hits.Count) {
+            Add-Finding -Category 'Signs of compromise' -Severity 'High' -Title "Suspicious command(s) typed into the Run box ($($hits.Count))" `
+                -Description 'Commands that download or run scripts were entered in the Windows Run box (Win+R). This is the signature of "ClickFix" attacks: a fake CAPTCHA, Teams or browser-error page tells the user to press Win+R and paste a command, which installs an info-stealer or remote-access trojan.' `
+                -Evidence $hits -Fix "1. Ask the user what they were doing; if they followed instructions from a web page, treat the PC as compromised.`n2. Disconnect it from the network, run a full and offline Defender scan, and check the other Signs of compromise findings.`n3. Reset passwords for everything the user signed in to from this PC (browser-saved passwords are the usual target) and revoke their sessions in Microsoft 365.`n4. Consider blocking the Run box for standard users and enabling ASR rules." `
+                -Command 'Start-MpWDOScan'
+        }
+    }
+
+    Invoke-Check 'PowerShell history (attacker commands)' {
+        $hi = '(?i)(mimikatz|sekurlsa|lsadump|procdump.*lsass|comsvcs(\.dll)?.*minidump|ntdsutil.*ifm|reg(\.exe)?\s+save\s+hklm\\(sam|system|security)|vssadmin(\.exe)?\s+delete|wmic\s+shadowcopy\s+delete|wbadmin\s+delete|bcdedit.*(recoveryenabled\s+no|ignoreallfailures)|wevtutil(\.exe)?\s+cl\b|Clear-EventLog|Set-MpPreference\s+.*-Disable\w+\s+\$?true|Add-MpPreference\s+-Exclusion|Invoke-(Kerberoast|ShareFinder|BloodHound|Mimikatz)|SharpHound|Rubeus|AdFind)'
+        $md = '(?i)(DownloadString|DownloadFile|Net\.WebClient|Invoke-WebRequest.+\|\s*iex|irm\s.+\|\s*iex|-enc(odedcommand)?\s+[a-z0-9+/=]{40,}|FromBase64String|nltest\s+/(domain_trusts|dclist)|net\s+group\s+"?domain admins|Start-BitsTransfer)'
+        $high = @(); $med = @()
+        foreach ($u in @(Get-ChildItem "$env:SystemDrive\Users" -Directory -ErrorAction SilentlyContinue)) {
+            $f = Join-Path $u.FullName 'AppData\Roaming\Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt'
+            if (-not (Test-Path -LiteralPath $f)) { continue }
+            foreach ($line in (Read-FileTail $f 524288)) {
+                if (-not $line -or $line -match '(?i)painfree|chocolatey\.org/install|community\.chocolatey|aka\.ms/install-powershell') { continue }
+                $show = if ($line.Length -gt 160) { $line.Substring(0, 160) + '...' } else { $line }
+                if ($line -match $hi) { $high += "$($u.Name): $show" } elseif ($line -match $md) { $med += "$($u.Name): $show" }
+            }
+        }
+        if ($high.Count) {
+            Add-Finding -Category 'Signs of compromise' -Severity 'Critical' -Title "Attacker-style commands in PowerShell history ($($high.Count))" `
+                -Description 'The PowerShell history of these profiles contains commands used to steal passwords, delete backups/shadow copies, clear logs or weaken Defender. Unless an admin ran these deliberately (e.g. a penetration test), this machine has been used by an attacker.' `
+                -Evidence ($high | Select-Object -Last 25) -Fix "1. Isolate the machine and preserve the evidence (copy the history file).`n2. Assume all credentials used on this machine are stolen: reset admin passwords, service account passwords and krbtgt (twice) on the domain.`n3. Check backups are intact and offline. Engage incident response."
+        }
+        if ($med.Count) {
+            Add-Finding -Category 'Security' -Severity 'Medium' -Title "Download-and-run commands in PowerShell history ($($med.Count))" `
+                -Description 'Commands that download and execute scripts, decode Base64 or enumerate domain admins. Admins do this too, but so do attackers and ClickFix lures. Review each line.' `
+                -Evidence ($med | Select-Object -Last 25) -Fix 'Confirm who ran each command and why. Investigate any you cannot explain.'
+        }
+    }
+
+    Invoke-Check 'Persistence from unusual locations' {
+        $rows = @()
+        $okSigner = '(?i)O=(Microsoft|Google|Zoom|Dropbox|Slack|Spotify|Adobe|Mozilla|Cisco|Citrix|Logitech|Dell|HP|Lenovo|Intel|NVIDIA|Realtek|Apple|Docker|GitHub|Discord|WhatsApp|Atlassian|JetBrains|Amazon|Brave|Opera|Grammarly|Notion|Canva|Figma|1Password|Bitwarden|LastPass|Webex|GoTo|RingCentral|Datto|Kaseya|ConnectWise|N-able|NinjaOne|Splashtop|TeamViewer)'
+        function Test-Unusual([string]$exe) {
+            if (-not $exe -or $exe -notmatch $userWritableRx) { return $null }
+            $sig = Get-SignatureStatus $exe
+            if ($sig -eq 'Missing') { return $null }   # broken entries are reported elsewhere
+            if ($sig -like 'Valid|*' -and $sig -match $okSigner) { return $null }
+            return $sig
+        }
+        foreach ($s in $services) {
+            $exe = Get-CommandPath $s.PathName
+            $sig = Test-Unusual $exe
+            if ($sig) { $rows += "Service '$($s.Name)' ($($s.StartMode), $($s.StartName)): $($s.PathName)  [signature: $($sig -replace '\|.*', '')]" }
+        }
+        $scriptRx = '(?i)(-enc(odedcommand)?\s+[a-z0-9+/=]{20,}|frombase64|downloadstring|\biex\b|invoke-expression|https?://|-w(indowstyle)?\s+h(idden)?.*(-c|-command)|mshta|javascript:|vbscript:)'
+        foreach ($t in @(Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object State -ne 'Disabled')) {
+            foreach ($a in @($t.Actions)) {
+                if (-not $a.Execute) { continue }
+                $cmdLine = "$($a.Execute) $($a.Arguments)"
+                $exe = Get-CommandPath ('"' + [Environment]::ExpandEnvironmentVariables($a.Execute.Trim('"')) + '"')
+                $sig = Test-Unusual $exe
+                if ($sig) { $rows += "Task '$($t.TaskPath)$($t.TaskName)': $cmdLine  [signature: $($sig -replace '\|.*', '')]" }
+                elseif ($a.Execute -match '(?i)(powershell|pwsh|cmd|wscript|cscript|mshta|rundll32|regsvr32)(\.exe)?"?$' -and "$($a.Arguments)" -match $scriptRx -and "$($a.Arguments)" -notmatch '(?i)CentraStage|Datto|NinjaRMM|LabTech|Kaseya|N-able|AdvancedMonitoringAgent') {
+                    $rows += "Task '$($t.TaskPath)$($t.TaskName)': $(if ($cmdLine.Length -gt 250) { $cmdLine.Substring(0, 250) + '...' } else { $cmdLine })"
+                }
+            }
+        }
+        $runKeys = @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run', 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce') + @($userHives | ForEach-Object { "$($_.Path)\Software\Microsoft\Windows\CurrentVersion\Run" })
+        foreach ($k in $runKeys) {
+            $item = Get-ItemProperty -LiteralPath $k -ErrorAction SilentlyContinue
+            if (-not $item) { continue }
+            foreach ($p in $item.PSObject.Properties) {
+                if ($p.Name -like 'PS*') { continue }
+                $v = "$($p.Value)"
+                $exe = Get-CommandPath $v
+                # Per-user apps legitimately live in AppData, so for Run keys only unsigned ones and script one-liners count
+                $sig = if ($exe -and $exe -match $userWritableRx) { Get-SignatureStatus $exe } else { $null }
+                if (($sig -and $sig -notlike 'Valid|*' -and $sig -ne 'Missing') -or ($v -match '(?i)(powershell|pwsh|mshta|wscript|cscript|rundll32|regsvr32|cmd(\.exe)?\s*/c)' -and $v -match $scriptRx)) {
+                    $rows += "Run key $($k -replace '^Registry::', '')\$($p.Name): $(if ($v.Length -gt 250) { $v.Substring(0, 250) + '...' } else { $v })$(if ($sig) { "  [signature: $sig]" })"
+                }
+            }
+        }
+        if ($rows.Count) {
+            Add-Finding -Category 'Signs of compromise' -Severity 'High' -Title "$($rows.Count) startup item(s) run unsigned code or hidden scripts from unusual locations" `
+                -Description 'Services, scheduled tasks or Run keys start programs from temporary/user folders without a valid signature, or launch hidden/encoded/downloaded scripts. Legitimate software rarely does this; malware, info-stealers and attackers'' remote-access tools do.' `
+                -Evidence $rows -Fix "1. Look up each file (right-click > Properties > Digital Signatures; upload the hash to VirusTotal).`n2. If it is not recognised, disable the entry, quarantine the file, and run a full and offline Defender scan.`n3. Use Sysinternals Autoruns (with 'Verify code signatures' and VirusTotal checks) for a complete view." `
+                -Command 'Get-FileHash "<path>" -Algorithm SHA256'
+        }
+    }
+
+    Invoke-Check 'WMI, accessibility and port-forward backdoors' {
+        # Permanent WMI event subscriptions that run commands or scripts
+        $wmi = @()
+        foreach ($cls in 'CommandLineEventConsumer', 'ActiveScriptEventConsumer') {
+            foreach ($c in @(Get-CimInstance -Namespace root\subscription -ClassName $cls -ErrorAction SilentlyContinue)) {
+                if ($c.Name -match '^(BVTConsumer|SCM Event Log Consumer)$') { continue }
+                $what = if ($c.CommandLineTemplate) { $c.CommandLineTemplate } elseif ($c.ScriptFileName) { $c.ScriptFileName } else { "$($c.ScriptText)".Substring(0, [math]::Min(200, "$($c.ScriptText)".Length)) }
+                $wmi += "$cls '$($c.Name)': $what"
+            }
+        }
+        if ($wmi.Count) {
+            Add-Finding -Category 'Signs of compromise' -Severity 'High' -Title "$($wmi.Count) WMI event subscription(s) run commands" `
+                -Description 'Permanent WMI subscriptions run a command or script whenever an event fires (e.g. at boot or every few minutes). They are invisible in Task Scheduler and services and are a favourite fileless persistence method. A few management tools use them; most machines have none.' `
+                -Evidence $wmi -Fix 'Identify the product that created each one. Remove unknown ones (consumer, filter and binding) and investigate how they got there.' `
+                -Command 'Get-CimInstance -Namespace root\subscription -ClassName __FilterToConsumerBinding | Format-List Filter, Consumer'
+        }
+        # Accessibility tools replaced with a shell (the "sticky keys" backdoor gives a SYSTEM prompt at the logon screen)
+        $acc = @()
+        foreach ($n in 'sethc', 'utilman', 'osk', 'Magnify', 'Narrator', 'DisplaySwitch', 'AtBroker') {
+            $f = Join-Path $env:SystemRoot "System32\$n.exe"
+            $item = Get-Item -LiteralPath $f -ErrorAction SilentlyContinue
+            if (-not $item) { continue }
+            $orig = "$($item.VersionInfo.OriginalFilename)"
+            if ($orig -and $orig -notmatch "(?i)^$n\.exe") { $acc += "$f reports itself as '$orig' (expected $n.exe)" }
+        }
+        if ($acc.Count) {
+            Add-Finding -Category 'Signs of compromise' -Severity 'Critical' -Title 'Accessibility tool replaced (sticky-keys backdoor)' `
+                -Description 'An accessibility program that can be started from the logon screen has been replaced with another program (often cmd.exe). Anyone who can reach the logon screen, including over RDP, gets a SYSTEM command prompt without a password.' `
+                -Evidence $acc -Fix 'Restore the original files (sfc /scannow), treat the machine as compromised, and check how the attacker got admin rights.' -Command 'sfc /scannow'
+        }
+        # netsh portproxy rules tunnel traffic (often RDP) through this machine
+        $pp = @()
+        foreach ($k in 'v4tov4', 'v4tov6', 'v6tov4', 'v6tov6') {
+            $item = Get-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\PortProxy\$k\tcp" -ErrorAction SilentlyContinue
+            if ($item) { foreach ($p in $item.PSObject.Properties) { if ($p.Name -notlike 'PS*') { $pp += "$k  listen $($p.Name) -> $($p.Value)" } } }
+        }
+        if ($pp.Count) {
+            Add-Finding -Category 'Signs of compromise' -Severity 'Medium' -Title "$($pp.Count) port-forwarding rule(s) (netsh portproxy)" `
+                -Description 'This machine forwards network connections to another address. Admins occasionally use this, but attackers use it to tunnel RDP and reach internal systems through a compromised host.' `
+                -Evidence $pp -Fix 'Remove rules you did not set up.' -Command 'netsh interface portproxy show all; netsh interface portproxy delete v4tov4 listenport=<port> listenaddress=<addr>'
+        }
+    }
+
+    Invoke-Check 'Programs dropped in folders malware favours' {
+        $since = (Get-Date).AddDays(-30)
+        $ext = '.exe', '.dll', '.scr', '.ps1', '.bat', '.cmd', '.vbs', '.js', '.jse', '.hta', '.msi'
+        $files = @()
+        $files += Get-FilesSafe -Root "$env:SystemDrive\Users\Public" -Extensions $ext -Depth 3 -Since $since -Max 300
+        $files += Get-FilesSafe -Root "$env:SystemDrive\PerfLogs" -Extensions $ext -Depth 3 -Since $since -Max 300
+        $files += Get-FilesSafe -Root $env:ProgramData -Extensions $ext -Depth 0 -Since $since -Max 300
+        foreach ($u in @(Get-ChildItem "$env:SystemDrive\Users" -Directory -ErrorAction SilentlyContinue)) {
+            $files += Get-FilesSafe -Root (Join-Path $u.FullName 'AppData\Roaming') -Extensions $ext -Depth 0 -Since $since -Max 100
+            $files += Get-FilesSafe -Root (Join-Path $u.FullName 'AppData\Local') -Extensions $ext -Depth 0 -Since $since -Max 100
+        }
+        $bad = @(foreach ($f in $files) {
+                $sig = if ($f.Extension -in '.exe', '.dll', '.scr', '.msi', '.ps1') { Get-SignatureStatus $f.FullName } else { 'Script' }
+                if ($sig -like 'Valid|*') { continue }
+                '{0:yyyy-MM-dd HH:mm}  {1}  ({2}, {3})' -f $f.LastWriteTime, $f.FullName, (Format-Size $f.Length), $sig
+            })
+        if ($bad.Count) {
+            Add-Finding -Category 'Signs of compromise' -Severity 'Medium' -Title "$($bad.Count) unsigned program(s) or script(s) recently dropped in unusual folders" `
+                -Description 'Unsigned programs and scripts written in the last 30 days to C:\Users\Public, C:\PerfLogs, the root of ProgramData, or the root of a user''s AppData. Normal installers use their own sub-folders; malware loaders and attacker tools are often dropped exactly here.' `
+                -Evidence $bad -Fix 'Check each file (hash on VirusTotal, who created it, when). Quarantine anything unknown and run a full Defender scan.' -Command 'Get-FileHash "<path>" -Algorithm SHA256'
+        }
+    }
+
+    Invoke-Check 'Remote access tools' {
+        # Legitimate remote-support tools are the most common way attackers keep hands-on access
+        $tools = [ordered]@{
+            'ScreenConnect / ConnectWise Control' = 'ScreenConnect'; 'AnyDesk' = 'AnyDesk'; 'TeamViewer' = 'TeamViewer'; 'Splashtop' = 'Splashtop'
+            'RustDesk' = 'RustDesk'; 'Atera' = 'Atera'; 'SimpleHelp' = 'SimpleHelp|JWrapper'; 'NetSupport' = 'NetSupport|client32'; 'MeshCentral' = 'Mesh Agent|MeshAgent'
+            'Action1' = 'Action1'; 'Level' = '^Level( Agent)?$'; 'Tactical RMM' = 'Tactical RMM|tacticalrmm'; 'Zoho Assist' = 'Zoho Assist|ZohoMeeting'; 'GoTo / LogMeIn' = 'LogMeIn|GoTo Resolve|GoToAssist'
+            'RemotePC' = 'RemotePC'; 'DWService' = 'DWAgent'; 'DameWare' = 'DameWare'; 'Supremo' = 'Supremo'; 'UltraViewer' = 'UltraViewer'; 'ToDesk' = 'ToDesk'; 'Radmin' = 'Radmin'
+            'Chrome Remote Desktop' = 'chromoting|Chrome Remote Desktop'; 'TightVNC / UltraVNC / RealVNC' = 'tvnserver|TightVNC|winvnc|RealVNC|vncserver'; 'Jump Desktop' = 'Jump Desktop'; 'Parsec' = 'Parsec'
+        }
+        $found = [ordered]@{}
+        foreach ($t in $tools.Keys) {
+            $rx = $tools[$t]
+            $svc = @($services | Where-Object { $_.Name -match $rx -or $_.DisplayName -match $rx })
+            # Datto RMM ships its own VNC (uvnc_service) for on-demand remote control
+            if ($t -like 'TightVNC*' -and $rmm -contains 'Datto RMM') { $svc = @($svc | Where-Object { $_.Name -ne 'uvnc_service' }) }
+            $proc = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match $rx })
+            if ($svc.Count -or $proc.Count) {
+                $found[$t] = @($svc | ForEach-Object { "service $($_.Name) ($($_.State)) $($_.PathName)" }) + @($proc | Where-Object { $_.Path } | ForEach-Object { "process $($_.ProcessName) $($_.Path)" } | Select-Object -Unique)
+            }
+        }
+        $PF.Info['Remote access tools'] = if ($found.Count) { $found.Keys -join ', ' } else { 'None found' }
+        # Running from a user folder = portable copy, typically launched by an attacker or a scam caller
+        $portable = @($found.Values | ForEach-Object { $_ } | Where-Object { $_ -match '^process' -and $_ -match $userWritableRx })
+        # Several ScreenConnect client IDs = several different servers can control this machine
+        $scIds = @($services | Where-Object { $_.Name -match '^ScreenConnect Client \(([0-9a-f]+)\)' } | ForEach-Object { $_.Name })
+        if ($portable.Count) {
+            Add-Finding -Category 'Signs of compromise' -Severity 'High' -Title 'Remote access tool running from a user folder' `
+                -Description 'A remote-control program is running as a portable copy from Downloads, AppData or another user folder rather than as an installed service. This is typical of tech-support scams and of attackers who got a user to run a tool.' `
+                -Evidence $portable -Fix 'Ask the user who asked them to run it. End the process, delete the file, and check what the remote party did (browser, email, banking, new programs).'
+        }
+        if ($scIds.Count -ge 2) {
+            Add-Finding -Category 'Signs of compromise' -Severity 'High' -Title "$($scIds.Count) different ScreenConnect clients installed" `
+                -Description 'Each ScreenConnect client service connects to a different ScreenConnect server. More than one means someone other than your usual provider may be able to control this machine; attackers often use ScreenConnect trial instances.' `
+                -Evidence $scIds -Fix 'Identify which instance belongs to your organisation (check the client''s config for the host name). Uninstall the others and investigate how they were installed.'
+        }
+        $limit = if ($rmm.Count) { 2 } else { 1 }
+        if ($found.Count -gt $limit) {
+            Add-Finding -Category 'Security' -Severity 'Medium' -Title "$($found.Count) remote access tools installed: $($found.Keys -join ', ')" `
+                -Description 'Every remote access tool is another way in, and attackers install trusted tools such as ScreenConnect, AnyDesk and Atera because antivirus ignores them. Keep only the one(s) your organisation manages.' `
+                -Evidence ($found.Keys | ForEach-Object { "$_"; $found[$_] | ForEach-Object { "    $_" } }) `
+                -Fix 'Confirm which tools are approved and who owns each account. Uninstall the rest. Block unapproved remote tools with Defender for Endpoint indicators, AppLocker/WDAC, or your firewall''s application control.'
+        }
+    }
+
+    #endregion
+
     #region ---------- Security configuration ----------
 
     Invoke-Check 'Antivirus and Defender' {
@@ -864,10 +1459,14 @@ function Start-Painfree {
                     -Evidence ($thirdParty | ForEach-Object { $_.displayName }) -Fix 'Keep one antivirus and uninstall the others with their vendor removal tool.'
             }
         }
-        else {
-            $avSvc = 'SentinelAgent|CSFalconService|SAVService|Sophos|ekrn|McAfee|mfemms|Symantec|SepMasterService|bdservicehost|EPSecurityService|WRSVC|CylanceSvc|TmCCSF|ds_agent|CarbonBlack|cbdefense|HuntressAgent|AvastSvc|AVP|klnagent'
-            $thirdParty = @($services | Where-Object { $_.Name -match "^($avSvc)" -and $_.State -eq 'Running' })
+        if (-not $thirdParty.Count) {
+            # Servers have no Security Center, and some business AV does not register with it either
+            $avSvc = 'SentinelAgent|CSFalconService|SAVService|Sophos|ekrn|McAfee|mfemms|Symantec|SepMasterService|bdservicehost|EPSecurityService|WRSVC|CylanceSvc|TmCCSF|ds_agent|CarbonBlack|cbdefense|AvastSvc|AVP|klnagent'
+            $avName = 'Datto AV|Trend Micro|Webroot|Bitdefender|ESET|Sophos|SentinelOne|CrowdStrike|Malwarebytes|Cylance|Carbon Black|Symantec|McAfee|Trellix|Kaspersky|WithSecure|F-Secure|Avast|AVG|VIPRE|Emsisoft|Cisco Secure Endpoint|Panda|Cortex XDR|Elastic Agent'
+            $thirdParty = @($services | Where-Object { $_.State -eq 'Running' -and ($_.Name -match "^($avSvc)" -or $_.DisplayName -match "($avName)") } |
+                    ForEach-Object { [pscustomobject]@{ displayName = $_.DisplayName } })
         }
+        $edrOnly = @($services | Where-Object { $_.State -eq 'Running' -and $_.DisplayName -match 'Datto EDR|Infocyte|HUNT Agent|Huntress|Blackpoint|SnapAgent' } | ForEach-Object DisplayName)
         $mp = if (Get-Command Get-MpComputerStatus -ErrorAction SilentlyContinue) { Get-MpComputerStatus -ErrorAction SilentlyContinue } else { $null }
         if ($mp) {
             $passive = "$($mp.AMRunningMode)" -match 'Passive|EDR'
@@ -877,9 +1476,56 @@ function Start-Painfree {
                         -Evidence "AntivirusEnabled=$($mp.AntivirusEnabled)  RealTimeProtectionEnabled=$($mp.RealTimeProtectionEnabled)  Mode=$($mp.AMRunningMode)" `
                         -Fix 'Turn on real-time protection in Windows Security, and check for a Group Policy that disables it.' -Command 'Set-MpPreference -DisableRealtimeMonitoring $false'
                 }
-                if ($mp.AntivirusSignatureAge -gt 3) {
-                    Add-Finding -Category 'Security' -Severity 'Medium' -Title "Defender signatures are $($mp.AntivirusSignatureAge) days old" -Description 'Out-of-date signatures miss new malware.' `
+                # 4294967295 (uint max) = Defender has no signature date, i.e. it is not running
+                $age = $mp.AntivirusSignatureAge
+                if ($age -gt 3 -and $age -lt 100000) {
+                    Add-Finding -Category 'Security' -Severity 'Medium' -Title "Defender signatures are $age days old" -Description 'Out-of-date signatures miss new malware.' `
                         -Evidence "Last updated: $($mp.AntivirusSignatureLastUpdated)" -Fix 'Update signatures and check this machine can reach Windows Update or your WSUS server.' -Command 'Update-MpSignature'
+                }
+                elseif ($age -ge 100000 -and $mp.AntivirusEnabled) {
+                    Add-Finding -Category 'Security' -Severity 'Medium' -Title 'Defender signature age is unknown' -Description 'Defender reports no signature date, which usually means its engine is not running or has never updated.' `
+                        -Evidence "AntivirusSignatureLastUpdated is empty" -Fix 'Run an update and check the Defender service is running.' -Command 'Update-MpSignature; Get-MpComputerStatus | Select-Object AMServiceEnabled, AntivirusEnabled, AntivirusSignatureLastUpdated'
+                }
+                if ($mp.AntivirusEnabled -and $mp.RealTimeProtectionEnabled) {
+                    $pref = Get-MpPreference -ErrorAction SilentlyContinue
+                    if ($pref) {
+                        # Exclusions that hide whole drives, user folders, script hosts or executable types
+                        $riskyPath = '(?i)^[a-z]:\\?$|\\Users\\?$|\\Users\\[^\\]+\\?$|\\(Temp|Tmp|AppData|AppData\\(Local|Roaming)|Downloads|Desktop|Documents|Public)\\?$|^[a-z]:\\ProgramData\\?$|^[a-z]:\\Windows(\\(System32|Temp))?\\?$|^\*'
+                        $risky = @()
+                        $risky += @($pref.ExclusionPath | Where-Object { $_ -and $_ -match $riskyPath } | ForEach-Object { "Path: $_" })
+                        $risky += @($pref.ExclusionProcess | Where-Object { $_ -match '(?i)(^|\\)(powershell|pwsh|cmd|wscript|cscript|mshta|rundll32|regsvr32|msiexec|explorer|svchost)\.exe$' } | ForEach-Object { "Process: $_" })
+                        $risky += @($pref.ExclusionExtension | Where-Object { $_ -match '(?i)^\.?(exe|dll|ps1|bat|cmd|vbs|js|hta|scr|msi|zip|iso|lnk)$' } | ForEach-Object { "Extension: $_" })
+                        $allEx = @(@($pref.ExclusionPath) + @($pref.ExclusionProcess) + @($pref.ExclusionExtension) | Where-Object { $_ })
+                        if ($risky.Count) {
+                            Add-Finding -Category 'Signs of compromise' -Severity 'High' -Title "Defender exclusions hide places malware runs from ($($risky.Count))" `
+                                -Description 'These exclusions stop Defender scanning whole drives, user or temp folders, script hosts or executable file types. Ransomware operators add exactly these before running their payload; some badly written software guides also suggest them.' `
+                                -Evidence (@($risky) + "All exclusions: $($allEx.Count)") -Fix 'Remove broad exclusions; exclude only the specific files or folders a vendor documents (e.g. database files). Check Protection history for anything detected in those locations before the exclusion was added.' `
+                                -Command 'Remove-MpPreference -ExclusionPath "<path>"'
+                        }
+                        $asr = @($pref.AttackSurfaceReductionRules_Ids | Where-Object { $_ })
+                        $asrOn = 0; for ($i = 0; $i -lt $asr.Count; $i++) { if (@($pref.AttackSurfaceReductionRules_Actions)[$i] -in 1, 2, 6) { $asrOn++ } }
+                        if (-not $asrOn) {
+                            Add-Finding -Category 'Security' -Severity 'Low' -Title 'Defender attack surface reduction (ASR) rules are not configured' `
+                                -Description 'ASR rules block the techniques most ransomware and info-stealers use: stealing passwords from LSASS, Office macros starting programs, PsExec/WMI remote execution, vulnerable drivers used to kill antivirus. They are free with Defender.' `
+                                -Evidence "ASR rules configured: $($asr.Count)" -Fix 'Turn on the key rules in Audit mode first (command below), check Defender event 1122 for a week, then switch them to Block (action 1) through Intune or Group Policy.' `
+                                -Command "Add-MpPreference -AttackSurfaceReductionRules_Ids 9e6c4e1f-7d60-472f-ba1a-a39ef669e4b2,56a863a9-875e-4185-98a7-b882c64b5ce5,d4f940ab-401b-4efc-aadc-ad5f3c50688a,d1e49aac-8f56-4280-b9ba-993a6d77406c,be9ba2d9-53ea-4cdc-84e5-9b1eeee46550,c1db55ab-c21a-4637-bb3f-a12568109d35 -AttackSurfaceReductionRules_Actions AuditMode,AuditMode,AuditMode,AuditMode,AuditMode,AuditMode" `
+                                -Reference 'https://learn.microsoft.com/defender-endpoint/attack-surface-reduction-rules-reference'
+                        }
+                        $weak = @()
+                        if ($null -ne $mp.IsTamperProtected -and -not $mp.IsTamperProtected) { $weak += 'Tamper protection: off (malware can switch Defender off)' }
+                        if ($pref.MAPSReporting -eq 0) { $weak += 'Cloud-delivered protection: off (new malware is caught much later)' }
+                        if ($pref.PUAProtection -eq 0) { $weak += 'Potentially unwanted app blocking: off' }
+                        if ($pref.EnableNetworkProtection -eq 0 -and -not $isServer) { $weak += 'Network protection: off (malicious sites are not blocked)' }
+                        if ($pref.DisableBehaviorMonitoring) { $weak += 'Behaviour monitoring: off' }
+                        if ($pref.DisableScriptScanning) { $weak += 'Script scanning (AMSI): off' }
+                        if ($pref.DisableIOAVProtection) { $weak += 'Scanning of downloaded files: off' }
+                        if ($weak.Count) {
+                            Add-Finding -Category 'Security' -Severity $(if ($weak -match 'Behaviour|Script|downloaded') { 'High' } elseif ($weak -match 'Tamper') { 'Medium' } else { 'Low' }) -Title "$($weak.Count) Defender protection feature(s) turned off" `
+                                -Description 'Defender is on, but some of its protection layers are disabled.' -Evidence $weak `
+                                -Fix 'Turn these back on (Windows Security, Intune or Group Policy). Tamper protection is enabled in Windows Security > Virus & threat protection settings, or centrally in Intune/Defender portal.' `
+                                -Command 'Set-MpPreference -MAPSReporting Advanced -SubmitSamplesConsent SendSafeSamples -PUAProtection Enabled -DisableBehaviorMonitoring $false -DisableScriptScanning $false -DisableIOAVProtection $false'
+                        }
+                    }
                 }
             }
             if ((Get-RegValue 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender' 'DisableAntiSpyware') -eq 1 -and -not $thirdParty.Count) {
@@ -889,18 +1535,56 @@ function Start-Painfree {
             $PF.Info['Antivirus'] = if ($thirdParty.Count) { ($thirdParty | ForEach-Object { if ($_.displayName) { $_.displayName } else { $_.DisplayName } }) -join ', ' } else { "Microsoft Defender ($($mp.AMRunningMode))" }
         }
         elseif ($thirdParty.Count) { $PF.Info['Antivirus'] = ($thirdParty | ForEach-Object { if ($_.displayName) { $_.displayName } else { $_.DisplayName } }) -join ', ' }
+        elseif ($edrOnly.Count) {
+            Add-Finding -Category 'Security' -Severity 'High' -Title "Only EDR found ($($edrOnly -join ', ')), no antivirus" -Description 'An EDR agent is running, but no antivirus was found: Microsoft Defender is missing or removed and no other AV service is running. Most EDR products expect an AV underneath them.' `
+                -Evidence (@($edrOnly) + 'Microsoft Defender: not present') -Fix 'Confirm in your RMM/EDR console whether an AV (for example Datto AV or Defender) should be on this machine. If not, reinstall Defender.' `
+                -Command $(if ($isServer) { 'Install-WindowsFeature Windows-Defender   # reboot required' } else { 'Get-Service WinDefend' })
+        }
         else {
-            Add-Finding -Category 'Security' -Severity 'High' -Title 'No antivirus detected' -Description 'Neither Microsoft Defender nor a known third-party antivirus was found running.' `
-                -Fix 'Install Microsoft Defender (Server: Install-WindowsFeature Windows-Defender) or your organisation''s antivirus.'
+            Add-Finding -Category 'Security' -Severity 'High' -Title 'No antivirus detected' -Description $(if ($isServer) { 'Microsoft Defender is not running and no known antivirus service was found. Windows Server has no Security Center, so an unusual product may be missed: check your RMM/EDR console before acting.' } else { 'Neither Microsoft Defender nor a known third-party antivirus was found running.' }) `
+                -Evidence $(if ((Get-RegValue 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender' 'DisableAntiSpyware') -eq 1) { 'HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\DisableAntiSpyware = 1 (often left behind when another AV is removed)' } else { 'Defender: not running' }) `
+                -Fix 'Install Microsoft Defender (Server: Install-WindowsFeature Windows-Defender) or your organisation''s antivirus. If an old AV was removed, delete the DisableAntiSpyware policy value and reboot so Defender starts again.'
         }
     }
 
-    Invoke-Check 'Firewall' {
-        foreach ($p in @(Get-NetFirewallProfile -ErrorAction SilentlyContinue)) {
-            if (-not $p.Enabled) {
-                $sev = if ($p.Name -eq 'Public') { 'High' } else { 'Medium' }
-                Add-Finding -Category 'Security' -Severity $sev -Title "Windows Firewall is off for the $($p.Name) profile" -Description 'With the firewall off every listening service is reachable from the network.' `
-                    -Evidence "$($p.Name): Enabled = False" -Fix 'Turn the firewall back on and add specific allow rules for what is needed, rather than disabling it.' -Command "Set-NetFirewallProfile -Profile $($p.Name) -Enabled True"
+    Invoke-Check 'Firewall and exposed services' {
+        $off = @(Get-NetFirewallProfile -ErrorAction SilentlyContinue | Where-Object { -not $_.Enabled })
+        if ($off.Count) {
+            Add-Finding -Category 'Security' -Severity $(if ($off.Name -contains 'Public' -or $off.Count -ge 3) { 'High' } else { 'Medium' }) -Title "Windows Firewall is off ($(($off.Name) -join ', ') profile$(if ($off.Count -gt 1) { 's' }))" `
+                -Description 'With the firewall off every listening service (RDP, SMB, SQL, management agents) is reachable from the network, which lets ransomware spread from one infected PC to every machine.' `
+                -Evidence ($off | ForEach-Object { "$($_.Name): Enabled = False" }) -Fix 'Turn the firewall back on and add specific allow rules for what is needed, rather than disabling it. Check the existing allow rules first so nothing breaks.' `
+                -Command "Set-NetFirewallProfile -Profile $(($off.Name) -join ',') -Enabled True"
+        }
+        # Network detected as Public on a domain machine = Network Location Awareness did not see the domain
+        $pubNet = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue | Where-Object { "$($_.NetworkCategory)" -eq 'Public' -and $_.IPv4Connectivity -ne 'Disconnected' })
+        if ($pubNet.Count -and $cs.PartOfDomain) {
+            Add-Finding -Category 'Network' -Severity 'Low' -Title 'Domain machine is on the Public network profile' `
+                -Description 'Windows did not recognise the domain network, so Public firewall rules apply. Shares, remote management and some apps stop working. On DCs this usually happens because NLA started before AD DS/DNS.' `
+                -Evidence ($pubNet | ForEach-Object { "$($_.InterfaceAlias): $($_.Name) = $($_.NetworkCategory)" }) -Fix 'Restart the Network Location Awareness service (on a DC, set it to Automatic (Delayed Start)), or disable and re-enable the adapter.' -Command 'Restart-Service NlaSvc -Force'
+        }
+        # Inbound allow rules that open risky ports to any address
+        $risky = @{ '3389' = 'RDP'; '445' = 'SMB'; '139' = 'NetBIOS'; '135' = 'RPC'; '1433' = 'SQL Server'; '5985' = 'WinRM'; '5986' = 'WinRM HTTPS'; '22' = 'SSH'; '5900' = 'VNC'; '21' = 'FTP'; '23' = 'Telnet' }
+        $rules = @(Get-NetFirewallRule -Enabled True -Direction Inbound -Action Allow -ErrorAction SilentlyContinue)
+        if ($rules.Count) {
+            $ports = @{}; foreach ($f in @(Get-NetFirewallPortFilter -All -ErrorAction SilentlyContinue)) { $ports[$f.InstanceID] = $f }
+            $addrs = @{}; foreach ($f in @(Get-NetFirewallAddressFilter -All -ErrorAction SilentlyContinue)) { $addrs[$f.InstanceID] = $f }
+            $open = @()
+            foreach ($r in $rules) {
+                $pf2 = $ports[$r.InstanceID]; $af = $addrs[$r.InstanceID]
+                if (-not $pf2 -or -not $af) { continue }
+                if ("$($r.Profile)" -notmatch 'Public|Any') { continue }
+                if (@($af.RemoteAddress) -notcontains 'Any') { continue }
+                foreach ($lp in @($pf2.LocalPort)) {
+                    if ($risky.ContainsKey("$lp")) { $open += "$($risky["$lp"]) (port $lp): '$($r.DisplayName)'  profile $($r.Profile), from any address" }
+                }
+            }
+            $open = @($open | Select-Object -Unique)
+            if ($open.Count) {
+                $attacked = @($PF['PublicAttackers'] | Where-Object { $_ }).Count -gt 0
+                Add-Finding -Category 'Security' -Severity $(if ($attacked) { 'High' } elseif ($open -match '^(RDP|SMB|SQL|VNC|Telnet|FTP)') { 'Medium' } else { 'Low' }) -Title "Risky ports allowed from any address on the Public profile ($($open.Count) rule(s))" `
+                    -Description "These firewall rules let any address, on any network including public Wi-Fi or a direct internet connection, reach remote-access or file-sharing ports. If the router forwards these ports too, they are exposed to the internet, which is the most common ransomware entry point.$(if ($attacked) { ' Internet addresses are already trying passwords on this machine.' })" `
+                    -Evidence $open -Fix "1. Restrict each rule to the Domain/Private profile and to your internal subnets (Remote address: LocalSubnet or your IP ranges).`n2. Check the router/firewall for port forwards to this machine and remove them; use a VPN or RD Gateway with MFA instead." `
+                    -Command 'Set-NetFirewallRule -DisplayName "<rule>" -Profile Domain,Private -RemoteAddress LocalSubnet'
             }
         }
     }
@@ -970,7 +1654,11 @@ function Start-Painfree {
             $chassis = @((Get-CimInstance Win32_SystemEnclosure).ChassisTypes)
             $laptop = @($chassis | Where-Object { $_ -in 8, 9, 10, 11, 12, 14, 18, 21, 30, 31, 32 }).Count -gt 0
             $bl = Get-BitLockerVolume -MountPoint $env:SystemDrive -ErrorAction SilentlyContinue
-            if ($bl -and "$($bl.ProtectionStatus)" -ne 'On') {
+            if ($bl -and "$($bl.ProtectionStatus)" -ne 'On' -and "$($bl.VolumeStatus)" -eq 'FullyEncrypted') {
+                Add-Finding -Category 'Security' -Severity 'Medium' -Title 'BitLocker is suspended on the system drive' -Description 'The drive is encrypted but protection is suspended, so the key is stored in the clear on the disk and anyone with the device can read it. Suspension is normally temporary (BIOS or Windows updates) and resumes after a reboot or two.' `
+                    -Evidence "$env:SystemDrive ProtectionStatus = $($bl.ProtectionStatus), VolumeStatus = $($bl.VolumeStatus)" -Fix 'Resume protection.' -Command "Resume-BitLocker -MountPoint $env:SystemDrive"
+            }
+            elseif ($bl -and "$($bl.ProtectionStatus)" -ne 'On') {
                 Add-Finding -Category 'Security' -Severity $(if ($laptop) { 'Medium' } else { 'Low' }) -Title "System drive is not protected by BitLocker" -Description 'If the device is lost or stolen, the data on the disk can be read.' `
                     -Evidence "$env:SystemDrive ProtectionStatus = $($bl.ProtectionStatus), VolumeStatus = $($bl.VolumeStatus)" -Fix 'Turn on BitLocker (or Device Encryption) and save the recovery key to Entra ID/AD or a safe place.'
             }
@@ -1001,9 +1689,108 @@ function Start-Painfree {
         }
     }
 
+    Invoke-Check 'Credential theft and attack hardening' {
+        $lsa = 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa'
+        $dg = Get-CimInstance -Namespace root\Microsoft\Windows\DeviceGuard -ClassName Win32_DeviceGuard -ErrorAction SilentlyContinue
+        $running = @($dg.SecurityServicesRunning)
+        $PF.Info['Credential Guard / HVCI'] = "Credential Guard $(if ($running -contains 1) { 'on' } else { 'off' }), memory integrity $(if ($running -contains 2) { 'on' } else { 'off' })"
+        $gaps = @()
+        $ppl = Get-RegValue $lsa 'RunAsPPL'
+        if ($ppl -notin 1, 2 -and -not ($running -contains 1)) { $gaps += "LSA protection (RunAsPPL) is off: tools like Mimikatz can read passwords and hashes from LSASS memory  [RunAsPPL = $(if ($null -eq $ppl) { 'not set' } else { $ppl })]" }
+        if ((Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Config' 'VulnerableDriverBlocklistEnable') -eq 0) { $gaps += 'Microsoft vulnerable driver blocklist is turned off: attackers load old signed drivers to kill antivirus/EDR ("bring your own vulnerable driver")  [VulnerableDriverBlocklistEnable = 0]' }
+        if (-not $isServer -and $build -ge 22000 -and $dg -and -not ($running -contains 2)) { $gaps += 'Memory integrity (HVCI) is off: it blocks malicious and vulnerable kernel drivers' }
+        $cached = Get-RegValue 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' 'CachedLogonsCount'
+        if ($isServer -and $cached -and [int]$cached -gt 4) { $gaps += "Server caches $cached domain logons: cached hashes can be cracked offline after a breach (servers rarely need more than 0-2)" }
+        if ((Get-RegValue $lsa 'DisableRestrictedAdmin') -eq 0 -and $isServer) { $gaps += 'RDP Restricted Admin mode is enabled: it allows pass-the-hash logons over RDP' }
+        if ((Get-RegValue $lsa 'RestrictAnonymousSAM') -eq 0) { $gaps += 'Anonymous users can list local accounts (RestrictAnonymousSAM = 0)' }
+        if ((Get-RegValue $lsa 'EveryoneIncludesAnonymous') -eq 1) { $gaps += 'Everyone includes Anonymous (EveryoneIncludesAnonymous = 1)' }
+        if ((Get-RegValue $lsa 'NoLMHash') -eq 0) { $gaps += 'LM password hashes are stored (NoLMHash = 0)' }
+        if ($gaps.Count) {
+            Add-Finding -Category 'Security' -Severity $(if ($isDC -or $gaps -match 'blocklist|Anonymous|LM password') { 'Medium' } else { 'Low' }) -Title "$($gaps.Count) credential-theft protection(s) missing" `
+                -Description 'After getting in, attackers steal passwords and hashes from memory and disk to spread to other machines. These settings make that much harder.' `
+                -Evidence $gaps -Fix "Enable LSA protection (test first: some old smart-card and AV plug-ins must be updated), keep the vulnerable driver blocklist on, enable memory integrity on Windows 11, and apply the Microsoft security baseline through Group Policy or Intune. Reboot after changing LSA settings." `
+                -Command "New-ItemProperty -Path '$lsa' -Name RunAsPPL -Value 1 -PropertyType DWord -Force   # reboot required" `
+                -Reference 'https://learn.microsoft.com/windows-server/security/credentials-protection-and-management/configuring-additional-lsa-protection'
+        }
+
+        # Name-poisoning protocols (Responder-style attacks capture password hashes on the LAN)
+        $poison = @()
+        if ((Get-RegValue 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient' 'EnableMulticast') -ne 0) { $poison += 'LLMNR is enabled (no policy turning it off)' }
+        $nb = @(Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Services\NetBT\Parameters\Interfaces' -ErrorAction SilentlyContinue | Where-Object { (Get-RegValue $_.PSPath 'NetbiosOptions') -ne 2 })
+        if ($nb.Count) { $poison += "NetBIOS over TCP/IP is not disabled on $($nb.Count) interface(s)" }
+        if ($cs.PartOfDomain -and $poison.Count -eq 2) {
+            Add-Finding -Category 'Security' -Severity 'Low' -Title 'LLMNR and NetBIOS name resolution are on' `
+                -Description 'When DNS cannot answer, Windows asks the whole network by LLMNR/NetBIOS. Any device on the LAN can answer and capture the user''s password hash (tools like Responder). On a domain with working DNS they are not needed.' `
+                -Evidence $poison -Fix 'Disable LLMNR by Group Policy (Computer > Administrative Templates > Network > DNS Client > Turn off multicast name resolution = Enabled) and disable NetBIOS over TCP/IP via DHCP option 001 or adapter settings. Test old printers/scanners first.' `
+                -Command "New-Item 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient' -Force | Out-Null; Set-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient' -Name EnableMulticast -Value 0"
+        }
+
+        # SMB client/server weaknesses
+        $smbIssues = @()
+        $smbC = Get-SmbClientConfiguration -ErrorAction SilentlyContinue
+        if ($smbC -and $smbC.EnableInsecureGuestLogons) { $smbIssues += 'SMB client allows insecure guest logons (no password, no signing): a rogue server can serve malware or capture data' }
+        $smbS = Get-SmbServerConfiguration -ErrorAction SilentlyContinue
+        if ($isServer -and -not $isDC -and $smbS -and -not $smbS.RequireSecuritySignature) { $smbIssues += 'SMB server does not require signing: NTLM relay attacks against this server are possible (Server 2025 requires it by default)' }
+        if ($smbS -and $smbS.EnableSMB1Protocol -eq $false -and $smbC -and (Get-WindowsOptionalFeature -Online -FeatureName SMB1Protocol-Client -ErrorAction SilentlyContinue).State -eq 'Enabled') { $smbIssues += 'SMB1 client component is still installed' }
+        if ($smbIssues.Count) {
+            Add-Finding -Category 'Security' -Severity 'Low' -Title "$($smbIssues.Count) SMB hardening gap(s)" -Description 'File-sharing settings that make relay and interception attacks easier.' -Evidence $smbIssues `
+                -Fix 'Require SMB signing on servers ("Microsoft network server: Digitally sign communications (always)"), turn off insecure guest logons, and remove SMB1. Check old NAS devices and scanners still work.' `
+                -Command 'Set-SmbServerConfiguration -RequireSecuritySignature $true -Force; Set-SmbClientConfiguration -EnableInsecureGuestLogons $false -Force'
+        }
+
+        # WinRM over HTTP with Basic or unencrypted traffic
+        $wsman = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WSMAN\Service'
+        $wsPol = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WinRM\Service'
+        $wr = @()
+        if ((Get-RegValue $wsman 'allow_unencrypted') -eq 1 -or (Get-RegValue $wsPol 'AllowUnencryptedTraffic') -eq 1) { $wr += 'AllowUnencrypted = true' }
+        if ((Get-RegValue $wsman 'auth_basic') -eq 1 -or (Get-RegValue $wsPol 'AllowBasic') -eq 1) { $wr += 'Basic authentication = true' }
+        if ($wr.Count -and $svcNames['WinRM'].State -eq 'Running') {
+            Add-Finding -Category 'Security' -Severity 'Medium' -Title 'WinRM accepts unencrypted or Basic-authentication connections' -Description 'Remote PowerShell credentials and commands can be read on the network.' -Evidence $wr `
+                -Fix 'Turn off Basic and unencrypted WinRM; use Kerberos or HTTPS.' -Command 'winrm set winrm/config/service @{AllowUnencrypted="false"}; winrm set winrm/config/service/auth @{Basic="false"}'
+        }
+
+        # LAPS: without it every PC often shares the same local admin password, so one breach unlocks them all
+        if ($cs.PartOfDomain -and -not $isDC) {
+            $laps = (Get-RegValue 'HKLM:\SOFTWARE\Microsoft\Policies\LAPS' 'BackupDirectory') -or (Get-RegValue 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\LAPS' 'BackupDirectory') -or
+                (Get-RegValue 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\LAPS\Config' 'BackupDirectory') -or (Get-RegValue 'HKLM:\SOFTWARE\Policies\Microsoft Services\AdmPwd' 'AdmPwdEnabled') -eq 1
+            if (-not $laps) {
+                Add-Finding -Category 'Security' -Severity 'Low' -Title 'LAPS is not managing the local Administrator password' `
+                    -Description 'If the local Administrator password is the same on many machines, an attacker who gets it from one machine can log on to all of them (pass-the-hash). Windows LAPS is built in and free.' `
+                    -Evidence 'No Windows LAPS or legacy LAPS policy found' -Fix 'Enable Windows LAPS by Group Policy or Intune (back up to AD or Entra ID). It is built in to Windows 10/11 and Server 2019+ with April 2023 updates; Server 2016 needs legacy LAPS.' `
+                    -Reference 'https://learn.microsoft.com/windows-server/identity/laps/laps-overview'
+            }
+        }
+    }
+
+    Invoke-Check 'Logging needed to investigate an attack' {
+        $gaps = @()
+        $ap = Invoke-Native 'auditpol.exe' '/get /category:* /r' 30
+        if ($ap) {
+            $rows = @($ap -split "`r?`n" | Where-Object { $_ } | ConvertFrom-Csv -ErrorAction SilentlyContinue)
+            $want = [ordered]@{ '{0CCE9215-69AE-11D9-BED3-505054503030}' = 'Logon'; '{0CCE922B-69AE-11D9-BED3-505054503030}' = 'Process Creation'; '{0CCE9235-69AE-11D9-BED3-505054503030}' = 'User Account Management'; '{0CCE9237-69AE-11D9-BED3-505054503030}' = 'Security Group Management'; '{0CCE922F-69AE-11D9-BED3-505054503030}' = 'Audit Policy Change' }
+            foreach ($g in $want.Keys) {
+                $row = $rows | Where-Object { "$($_.'Subcategory GUID')" -eq $g } | Select-Object -First 1
+                if ($row -and "$($row.'Inclusion Setting')" -match '^(No Auditing|)$') { $gaps += "Audit '$($want[$g])': not audited" }
+            }
+        }
+        if ((Get-RegValue 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Audit' 'ProcessCreationIncludeCmdLine_Enabled') -ne 1) { $gaps += 'Process command lines are not recorded in event 4688' }
+        if ((Get-RegValue 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging' 'EnableScriptBlockLogging') -ne 1) { $gaps += 'PowerShell script block logging is off' }
+        $secLog = Get-WinEvent -ListLog Security -ErrorAction SilentlyContinue
+        $minLog = if ($isDC) { 1GB } elseif ($isServer) { 256MB } else { 128MB }
+        if ($secLog -and $secLog.MaximumSizeInBytes -lt $minLog) { $gaps += "Security log is only $(Format-Size $secLog.MaximumSizeInBytes) (keeps $(if ($secLog.RecordCount) { "about $($secLog.RecordCount) events" } else { 'little history' }); recommended at least $(Format-Size $minLog))" }
+        if ($gaps.Count -ge 2) {
+            Add-Finding -Category 'Security' -Severity $(if ($isServer) { 'Medium' } else { 'Low' }) -Title 'Logging is too limited to investigate an attack' `
+                -Description 'If this machine is breached, these logs are what an investigator (or your cyber insurer) needs to work out how the attacker got in and what they did. Several of them are off or too small.' `
+                -Evidence $gaps -Fix 'Apply the Microsoft security baseline audit policy by Group Policy, enable command-line process auditing and PowerShell script block logging, and enlarge the Security log. Ideally forward logs to a SIEM or your RMM/EDR.' `
+                -Command "auditpol /set /subcategory:`"Logon`" /success:enable /failure:enable`nauditpol /set /subcategory:`"Process Creation`" /success:enable`nwevtutil sl Security /ms:$([int64]$minLog)"
+        }
+    }
+
     Invoke-Check 'Shares and certificates' {
         foreach ($sh in @(Get-SmbShare -Special $false -ErrorAction SilentlyContinue)) {
             $acc = @(Get-SmbShareAccess -Name $sh.Name -ErrorAction SilentlyContinue | Where-Object { $_.AccountName -match '^(Everyone|NT AUTHORITY\\Authenticated Users|BUILTIN\\Users)$' -and "$($_.AccessRight)" -match 'Full|Change' -and "$($_.AccessControlType)" -eq 'Allow' })
+            # Printer queues are shared with Everyone by design
+            if ($sh.ShareType -match 'Print' -or $sh.Path -match 'LocalsplOnly|,LocalsplOnly') { continue }
             if ($acc.Count -and $sh.Name -notmatch '^(SYSVOL|NETLOGON|print\$)$') {
                 Add-Finding -Category 'Security' -Severity 'Low' -Title "Share '$($sh.Name)' gives broad write access" -Description 'Everyone/Users have Change or Full Control at share level. NTFS permissions may still restrict access, but broad share rights make ransomware spread easier.' `
                     -Evidence ($acc | ForEach-Object { "$($sh.Name) ($($sh.Path)): $($_.AccountName) $($_.AccessRight)" }) -Fix 'Grant share access to specific groups and control detail with NTFS permissions.'
@@ -1036,14 +1823,31 @@ function Start-Painfree {
         $dns = @(Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceIndex -in $upIdx -and $_.ServerAddresses })
         $PF.Info['DNS servers'] = (($dns | ForEach-Object { $_.ServerAddresses }) | Select-Object -Unique) -join ', '
         if ($cs.PartOfDomain) {
-            $bad = @($dns | Where-Object { @($_.ServerAddresses | Where-Object { $_ -match $public -or ($_ -notmatch '^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.|127\.|169\.254\.)') }).Count })
-            if ($bad.Count) {
-                Add-Finding -Category 'Network' -Severity 'High' -Title 'Domain-joined machine uses non-domain DNS servers' -Description 'Domain members must use only domain DNS servers. Public DNS (e.g. 8.8.8.8) cannot resolve the domain and causes slow logons, Group Policy failures and authentication errors.' `
-                    -Evidence ($bad | ForEach-Object { "$($_.InterfaceAlias): $($_.ServerAddresses -join ', ')" }) -Fix 'Set the adapter (or DHCP scope option 006) to the domain controllers'' DNS addresses only. Put public DNS as forwarders on the DC instead.' `
+            $myIps = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | ForEach-Object IPAddress)
+            $dcIps = @()
+            try { $dcIps = @([System.DirectoryServices.ActiveDirectory.Domain]::GetComputerDomain().DomainControllers | ForEach-Object { $_.IPAddress }) } catch {}
+            if (-not $dcIps.Count) { try { $dcIps = @(Resolve-DnsName -Name $cs.Domain -Type A -DnsOnly -ErrorAction Stop | ForEach-Object IPAddress) } catch {} }
+            $rows = @()
+            foreach ($d in $dns) {
+                foreach ($ip in @($d.ServerAddresses)) {
+                    if ($ip -match $public -or (Test-PublicIp $ip)) { $rows += "$($d.InterfaceAlias): $ip is a public DNS server" }
+                    elseif ($dcIps.Count -and $ip -notin $dcIps -and $ip -notmatch '^127\.' -and $ip -notin $myIps) { $rows += "$($d.InterfaceAlias): $ip is not a domain controller (router or other device?)" }
+                }
+                if ($isDC -and @($d.ServerAddresses)[0] -match '^127\.' -and @($d.ServerAddresses).Count -gt 1) { $rows += "$($d.InterfaceAlias): loopback 127.0.0.1 is listed first (Microsoft recommends another DC first and loopback last)" }
+            }
+            if ($rows.Count) {
+                $hard = @($rows | Where-Object { $_ -notmatch 'loopback' })
+                Add-Finding -Category 'Network' -Severity $(if ($hard.Count) { 'High' } else { 'Low' }) -Title $(if ($hard.Count) { 'Domain-joined machine uses non-domain DNS servers' } else { 'DC DNS server order is not as recommended' }) `
+                    -Description 'Domain machines must use only domain controllers for DNS. Public DNS (e.g. 8.8.8.8) or the router cannot resolve the domain, so whenever Windows switches to it you get slow logons, Group Policy failures (GroupPolicy 1030/1129) and authentication errors.' `
+                    -Evidence (@($rows) + "Domain controllers: $(if ($dcIps.Count) { $dcIps -join ', ' } else { 'could not be listed' })") `
+                    -Fix $(if ($isDC) { "On a DC: list another DC's IP first (if there is one), this DC's own IP next, and 127.0.0.1 last. Never list public DNS or the router on the adapter; put them as forwarders in the DNS server instead.`nAlso check DHCP scope option 006 hands out only DC addresses." } else { 'Set the adapter (or DHCP scope option 006) to the domain controllers'' DNS addresses only. Put public DNS as forwarders on the DCs instead.' }) `
                     -Command 'Set-DnsClientServerAddress -InterfaceAlias "<adapter>" -ServerAddresses ("<DC1 IP>","<DC2 IP>")'
             }
         }
-        $apipa = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -like '169.254.*' -and $_.InterfaceIndex -in $upIdx })
+        # Lenovo XClarity, Dell iDRAC and HPE iLO expose a USB network adapter with a 169.254 address on purpose
+        $bmcRx = '(?i)Remote NDIS|RNDIS|USB.*(Ethernet|Network).*(XClarity|IMM|iDRAC|iLO)|XClarity|IBM USB|Lenovo USB|iDRAC|iLO Virtual NIC|HPE Virtual NIC'
+        $bmcIdx = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceDescription -match $bmcRx } | ForEach-Object ifIndex)
+        $apipa = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -like '169.254.*' -and $_.InterfaceIndex -in $upIdx -and $_.InterfaceIndex -notin $bmcIdx })
         if ($apipa.Count) {
             Add-Finding -Category 'Network' -Severity 'High' -Title 'Network adapter has a self-assigned (169.254) address' -Description 'The adapter could not get an address from DHCP, so it has no working network connection.' `
                 -Evidence ($apipa | ForEach-Object { "$($_.InterfaceAlias): $($_.IPAddress)" }) -Fix 'Check the cable/Wi-Fi, switch port and that the DHCP server is reachable and has free addresses. Then renew.' -Command 'ipconfig /renew'
@@ -1070,6 +1874,15 @@ function Start-Painfree {
                     -Evidence $w32 -Fix $(if ($isDC) { 'On the PDC emulator, set an external NTP source; other DCs and members should use the domain hierarchy.' } elseif ($cs.PartOfDomain) { 'Domain members should sync from the domain hierarchy.' } else { 'Set an internet time server.' }) `
                     -Command $(if ($isDC) { 'w32tm /config /manualpeerlist:"time.windows.com,0x8 pool.ntp.org,0x8" /syncfromflags:manual /reliable:yes /update; w32tm /resync' } elseif ($cs.PartOfDomain) { 'w32tm /config /syncfromflags:domhier /update; w32tm /resync' } else { 'w32tm /config /manualpeerlist:"time.windows.com,0x8" /syncfromflags:manual /update; w32tm /resync' })
             }
+        }
+        $timeTools = @(foreach ($k in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*') {
+                Get-ItemProperty $k -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -match '^(NetTime|Meinberg|NTP for Windows|Dimension 4|Atomic Clock Sync|AtomTime|TimeSync|Tardis|SP TimeSync)' } | ForEach-Object { $_.DisplayName }
+            })
+        if ($timeTools.Count) {
+            Add-Finding -Category 'Network' -Severity $(if ("$($PF.Info['Time source'])" -match 'Local CMOS|Free-running') { 'Medium' } else { 'Low' }) -Title "Third-party time software installed: $($timeTools -join ', ')" `
+                -Description 'Running a separate time tool alongside Windows Time makes two programs fight over the clock and hides Windows Time misconfiguration. Windows Time is sufficient on all supported versions.' `
+                -Evidence (@($timeTools) + "Windows Time source: $($PF.Info['Time source'])") -Fix 'Uninstall the third-party tool and configure Windows Time instead (domain members: domain hierarchy; standalone and PDC: an NTP pool).' `
+                -Command 'w32tm /config /manualpeerlist:"0.pool.ntp.org,0x8 1.pool.ntp.org,0x8 time.windows.com,0x8" /syncfromflags:manual /update; Restart-Service w32time; w32tm /resync /force'
         }
         $winhttp = (& netsh winhttp show proxy 2>$null) -join ' '
         if ($winhttp -match 'Proxy Server\(s\)\s*:\s*(\S+)') {
@@ -1122,10 +1935,10 @@ function Start-Painfree {
             @{ P = '^Java( \d+)?( Update \d+)?( \(64-bit\))?$|^Java\(TM\) [67]'; S = 'Medium'; R = 'Java Runtime is a frequent attack target. Remove it unless an application needs it; otherwise keep it updated.' }
             @{ P = '^Adobe Reader (X|XI|9|8)\b|^Adobe Acrobat (X|XI|9|8|2015|2017)\b'; S = 'High'; R = 'This Adobe Reader/Acrobat version is out of support.' }
             @{ P = '^Microsoft Office.*\b(2007|2010|2013|2016|2019|2021)\b|^Microsoft (Visio|Project).*\b(2010|2013|2016|2019|2021)\b|^Office (16|15) Click-to-Run|Office LTSC.*2021'; S = 'High'; R = 'This Office version no longer receives security updates (Office 2016/2019 ended Oct 2025, Office 2021/LTSC 2021 ended Oct 2026).' }
-            @{ P = '^Microsoft SQL Server (2005|2008|2012|2014)\b(?!.*(Native Client|ODBC|Driver|Compact|LocalDB|Management Objects|CLR|T-SQL|Setup Support|Policies|VSS Writer|Browser))'; S = 'High'; R = 'This SQL Server version is out of support.' }
+            @{ P = '^Microsoft SQL Server (2005|2008|2012|2014)\b(?!.*(Native Client|ODBC|Driver|Compact|LocalDB|Management Objects|CLR|T-SQL|Setup Support|Policies|VSS Writer|Browser|Backward compatibility|Shared Management|Data-Tier|Transact-SQL|System CLR))'; S = 'High'; R = 'This SQL Server version is out of support.' }
             @{ P = '^Internet Explorer|^Microsoft Edge Legacy'; S = 'Low'; R = 'Retired browser.' }
             @{ P = 'Toolbar$|^Ask Toolbar|^Babylon|^Conduit|^Yahoo! (Toolbar|Search)|^Bing Bar'; S = 'Medium'; R = 'Browser toolbar / search hijacker (potentially unwanted program).' }
-            @{ P = '^(Segurazo|SAntivirus|ByteFence|Reimage|Restoro|SlimCleaner|MyPC Backup|WebDiscover|OneLaunch|Wave Browser|Shift Browser|PC App Store|Hola|PC Optimizer|Driver Booster|Driver Easy|DriverPack|Advanced SystemCare|WinZip Driver Updater|Systweak|PC Accelerate|Total PC Cleaner|Search Protect|Web Companion|PDFreeConverter|PDF Pro|ShieldApps|WildTangent|Bonjour)'; S = 'Medium'; R = 'Potentially unwanted program, scareware or bundleware. Safe to remove.' }
+            @{ P = '^(Segurazo|SAntivirus|ByteFence|Reimage|Restoro|SlimCleaner|MyPC Backup|WebDiscover|OneLaunch|Wave Browser|Shift Browser|PC App Store|Hola|PC Optimizer|Driver Booster|Driver Easy|DriverPack|Advanced SystemCare|WinZip Driver Updater|Systweak|PC Accelerate|Total PC Cleaner|Search Protect|Web Companion|PDFreeConverter|PDF Pro|ShieldApps|WildTangent)'; S = 'Medium'; R = 'Potentially unwanted program, scareware or bundleware. Safe to remove.' }
             @{ P = '^(McAfee|Norton|Avast|AVG|Avira|Kaspersky|Bitdefender|ESET|Malwarebytes|Webroot|Trend Micro|Sophos Home|Total ?AV|Panda)\b.*(Trial|Security|Antivirus|Internet Security|LiveSafe|360|Free)'; S = 'Info'; R = 'Consumer antivirus. Keep only one AV; remove trial or duplicate products (Defender is built in).' }
             @{ P = '^(CCleaner|Glary Utilities|Wise (Care|Registry)|Auslogics|IObit|Registry (Mechanic|Cleaner|Booster)|Clean Master)'; S = 'Low'; R = 'Registry cleaners / "optimisers" provide no real benefit and can break Windows.' }
             @{ P = '^(Booking\.com|Candy Crush|Dropbox Promotion|ExpressVPN Promotion|Amazon Assistant|Coupon)'; S = 'Low'; R = 'Pre-installed promotional software (bloatware).' }
@@ -1143,12 +1956,14 @@ function Start-Painfree {
         # Version-based checks for widely exploited tools
         foreach ($a in $apps) {
             $reason = $null
-            if ($a.Name -match '^7-Zip' -and (Test-VersionBelow $a.Version '24.9')) { $reason = '7-Zip older than 24.09 has known vulnerabilities (e.g. CVE-2025-0411). Update it.' }
+            if ($a.Name -match '^7-Zip' -and (Test-VersionBelow $a.Version '25.1')) { $reason = '7-Zip older than 25.01 has known vulnerabilities (CVE-2025-0411 Mark-of-the-Web bypass, CVE-2025-55188). Update it.' }
             elseif ($a.Name -match '^WinRAR' -and (Test-VersionBelow $a.Version '7.13')) { $reason = 'WinRAR older than 7.13 has actively exploited vulnerabilities (CVE-2025-8088, CVE-2023-38831). Update it.' }
-            elseif ($a.Name -match '^Notepad\+\+' -and (Test-VersionBelow $a.Version '8.8.2')) { $reason = 'Outdated Notepad++ with known vulnerabilities. Update it.' }
-            elseif ($a.Name -match '^(TeamViewer|AnyDesk|ScreenConnect|ConnectWise Control|Splashtop|RustDesk|UltraVNC|TightVNC|RealVNC|LogMeIn|Remote Utilities|Atera|NinjaRMM)' -and $isServer) { $reason = 'Remote access tools on servers are a common attacker entry point. Keep only the ones your organisation manages.' }
+            elseif ($a.Name -match '^Notepad\+\+' -and (Test-VersionBelow $a.Version '8.8.9')) { $reason = 'Notepad++ older than 8.8.9 has known vulnerabilities, and its updater could be hijacked to install malware. Update it manually from notepad-plus-plus.org.' }
+            elseif ($a.Name -match '^SimpleHelp' -and (Test-VersionBelow $a.Version '5.5.8')) { $reason = 'SimpleHelp older than 5.5.8 has vulnerabilities used by ransomware gangs to break into the machines it manages (CVE-2024-57727/57728). Update the SimpleHelp server immediately.' }
+            elseif ($a.Name -match '^ScreenConnect(?! Client)|^ConnectWise Control(?! Client)' -and (Test-VersionBelow $a.Version '23.9.8')) { $reason = 'This ScreenConnect server version has a critical authentication bypass (CVE-2024-1709) that is mass-exploited. Update or take it offline.' }
+            elseif ($a.Name -match '^Veeam Backup & Replication' -and (Test-VersionBelow $a.Version '12.3.1')) { $reason = 'Veeam Backup & Replication older than 12.3.1 has remote code execution flaws that ransomware gangs use to destroy backups (CVE-2024-40711, CVE-2025-23120). Update Veeam, and keep the backup server off the domain.' }
             if ($reason) {
-                if (-not $hits.ContainsKey($reason)) { $hits[$reason] = @{ Sev = $(if ($reason -match 'Remote access') { 'Info' } else { 'Medium' }); Apps = New-Object System.Collections.Generic.List[object] } }
+                if (-not $hits.ContainsKey($reason)) { $hits[$reason] = @{ Sev = $(if ($reason -match 'ScreenConnect|SimpleHelp|Veeam') { 'Critical' } else { 'Medium' }); Apps = New-Object System.Collections.Generic.List[object] } }
                 $hits[$reason].Apps.Add($a)
             }
         }
@@ -1181,7 +1996,8 @@ function Start-Painfree {
         try {
             $bloat = 'king\.com\.|Microsoft\.BingNews|Microsoft\.GetHelp|Microsoft\.Getstarted|Microsoft\.MicrosoftSolitaireCollection|Microsoft\.MixedReality\.Portal|Microsoft\.SkypeApp|Microsoft\.WindowsFeedbackHub|Microsoft\.ZuneVideo|Clipchamp\.Clipchamp|Microsoft\.549981C3F5F10|Microsoft\.MicrosoftOfficeHub|Disney|SpotifyAB|Facebook|Instagram|TikTok|Twitter|AmazonVideo|Microsoft\.BingSports|Microsoft\.BingFinance|Microsoft\.People|Microsoft\.Messaging|Microsoft\.OneConnect|Microsoft\.Print3D|Microsoft\.3DBuilder|Microsoft\.Microsoft3DViewer|Microsoft\.Todos|MicrosoftTeams$|Microsoft\.GamingApp|Microsoft\.XboxApp|Microsoft\.XboxGamingOverlay|Microsoft\.Xbox\.TCUI|Microsoft\.XboxSpeechToTextOverlay|Microsoft\.XboxIdentityProvider'
             if ($isServer) { $bloat += '|Microsoft\.Xbox' }
-            $appx = @(Get-AppxPackage -AllUsers -ErrorAction Stop | Where-Object { $_.Name -match "^($bloat)" -and -not $_.IsFramework -and -not $_.NonRemovable } | Sort-Object Name -Unique)
+            # XboxGameCallableUI is a system component on Server 2016 and cannot be removed
+            $appx = @(Get-AppxPackage -AllUsers -ErrorAction Stop | Where-Object { $_.Name -match "^($bloat)" -and $_.Name -ne 'Microsoft.XboxGameCallableUI' -and -not $_.IsFramework -and -not $_.NonRemovable -and $_.SignatureKind -ne 'System' } | Sort-Object Name -Unique)
         }
         catch {}
         if ($appx.Count) {
@@ -1224,9 +2040,10 @@ function Start-Painfree {
                 'CBS/DISM logs'                   = "$env:SystemRoot\Logs\CBS"
                 'Delivery Optimization cache'     = "$env:SystemRoot\ServiceProfiles\NetworkService\AppData\Local\Microsoft\Windows\DeliveryOptimization\Cache"
                 'Windows Error Reporting'         = "$env:ProgramData\Microsoft\Windows\WER"
-                'Recycle Bin (all users)'         = "$env:SystemDrive\`$Recycle.Bin"
-                'IIS logs'                        = "$env:SystemDrive\inetpub\logs\LogFiles"
             }
+            # Emptying everyone's Recycle Bin on shared PCs and RDS hosts deletes other people's files
+            if (-not $isServer -and $userHives.Count -le 1) { $places['Recycle Bin (all users)'] = "$env:SystemDrive\`$Recycle.Bin" }
+            if ($PF.Roles -contains 'IIS (web server)') { $places['IIS logs'] = "$env:SystemDrive\inetpub\logs\LogFiles" }
             $rows = @(); $total = 0
             foreach ($n in $places.Keys) {
                 $s = Get-FolderSize $places[$n]
@@ -1238,31 +2055,52 @@ function Start-Painfree {
             if ($total -gt 1GB) {
                 Add-Finding -Category 'Disk' -Severity $(if ($total -gt 10GB) { 'Medium' } else { 'Low' }) -Title "About $(Format-Size $total) can likely be cleaned up" `
                     -Description 'Temporary files, caches, old logs and leftovers that are safe to clean with the right tools.' -Evidence $rows `
-                    -Fix "1. Run Disk Cleanup as admin (cleanmgr), click 'Clean up system files' and tick Temporary files, Windows Update Cleanup, Previous Windows installation(s), Delivery Optimization files.`n2. Empty the Recycle Bin.`n3. For IIS logs, delete logs older than 30 days or schedule it.`n4. Clean the component store with DISM." `
-                    -Command "cleanmgr /sageset:1 ; cleanmgr /sagerun:1`nDism /Online /Cleanup-Image /StartComponentCleanup`nGet-ChildItem C:\inetpub\logs\LogFiles -Recurse -File | Where-Object LastWriteTime -lt (Get-Date).AddDays(-30) | Remove-Item"
+                    -Fix "1. Run Disk Cleanup as admin (cleanmgr), click 'Clean up system files' and tick Temporary files, Windows Update Cleanup, Previous Windows installation(s), Delivery Optimization files.$(if ($places.Contains('Recycle Bin (all users)')) { "`n2. Empty the Recycle Bin (check with the user first)." })$(if ($places.Contains('IIS logs')) { "`n3. For IIS logs, delete logs older than 30 days or schedule it." })`nFinally, clean the component store with DISM." `
+                    -Command ("cleanmgr /sageset:1 ; cleanmgr /sagerun:1`nDism /Online /Cleanup-Image /StartComponentCleanup" + $(if ($places.Contains('IIS logs')) { "`nGet-ChildItem C:\inetpub\logs\LogFiles -Recurse -File | Where-Object LastWriteTime -lt (Get-Date).AddDays(-30) | Remove-Item" } else { '' }))
             }
         }
 
         Invoke-Check 'Program logs (errors in application log files)' {
             $dirs = @($env:ProgramData, ${env:ProgramFiles}, ${env:ProgramFiles(x86)}) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
-            $files = foreach ($d in $dirs) {
-                Get-ChildItem -Path $d -Include *.log, *.txt -Recurse -Depth 4 -File -ErrorAction SilentlyContinue |
-                    Where-Object { $_.LastWriteTime -gt $PF.Start -and $_.Length -gt 0 -and $_.FullName -notmatch '\\Microsoft\\(Windows|Search|Diagnosis|Network)\\|\\WER\\|\\Package Cache\\|\\Windows Defender\\|\\inetpub\\|readme|license|third.?party|notice' }
-            }
+            $skipDirs = '(?i)\\Microsoft\\(Windows|Search|Diagnosis|Network|EdgeUpdate|Edge|Windows Defender)(\\|$)|\\WER(\\|$)|\\Package Cache(\\|$)|\\Windows Defender(\\|$)|\\inetpub(\\|$)|\\WindowsApps(\\|$)|readme|license|third.?party|notice'
+            # Folder-by-folder walk: one protected folder no longer aborts the whole check ("Access is denied")
+            $files = @(foreach ($d in $dirs) { foreach ($f in (Get-FilesSafe -Root $d -Extensions '.log', '.txt' -Depth 4 -Since $PF.Start -ExcludeRx $skipDirs -Max 3000)) { if ($f.Length -gt 0) { $f } } })
             $files = @($files | Sort-Object LastWriteTime -Descending | Select-Object -First 300)
-            $results = foreach ($f in $files) {
+            $errRx = '(?i)(\[(ERR|ERROR|FTL|FATAL|CRIT)\]|\|(ERROR|FATAL)\||\b(ERROR|FATAL|CRITICAL)\b\s*[:\-\]|]|\bunhandled exception\b|Exception:\s)'
+            $skipRx = '(?i)\b(WARN|WARNING|INFO|INFORMATION|DEBUG|TRACE|VERBOSE\d*|NOTICE)\b|analytics|telemetry|countly|\b0 errors?\b|no errors?|errors?\s*[:=]\s*(0|none)\b|OpenProcess.*access is denied|All pipe instances are busy'
+            $netRx = '(?i)no such host|error sending request|failed to send request|NameResolutionFailure|could not be resolved|os error 11001|WSAHOST_NOT_FOUND|actively refused|connection (timed out|was closed)|unable to connect to the remote server|network is unreachable|0x80072ee[27]'
+            $byApp = @{}; $netApps = @{}
+            foreach ($f in $files) {
+                $app = ($f.FullName -replace '^(?i)[a-z]:\\(ProgramData|Program Files( \(x86\))?)\\', '' -split '\\')[0]
                 $lines = Read-FileTail $f.FullName 262144
-                $hits = @($lines | Where-Object { $_ -match '(?i)\b(error|fatal|exception|critical|failed|failure)\b' -and $_ -notmatch '(?i)\b0 errors?\b|no errors?|errors?\s*[:=]\s*0\b|without error|error.?level\s*[:=]\s*(info|debug)' })
-                if ($hits.Count -ge 20) { [pscustomobject]@{ File = $f.FullName; Count = $hits.Count; Sample = @($hits | Select-Object -Last 5) ; Modified = $f.LastWriteTime } }
+                $net = @($lines | Where-Object { $_ -match $netRx })
+                if ($net.Count) {
+                    if (-not $netApps.ContainsKey($app)) { $netApps[$app] = @{ Count = 0; Sample = '' } }
+                    $netApps[$app].Count += $net.Count
+                    if (-not $netApps[$app].Sample) { $netApps[$app].Sample = "$($net[-1])".Trim() }
+                }
+                $hits = @($lines | Where-Object { $_ -match $errRx -and $_ -notmatch $skipRx -and $_ -notmatch $netRx })
+                if (-not $hits.Count) { continue }
+                if (-not $byApp.ContainsKey($app)) { $byApp[$app] = @{ Count = 0; Files = New-Object System.Collections.Generic.List[string]; Sample = $null; Newest = $f } }
+                $a = $byApp[$app]
+                $a.Count += $hits.Count; $a.Files.Add($f.FullName)
+                if (-not $a.Sample) { $a.Sample = @($hits | Select-Object -Last 5); $a.Newest = $f }
             }
-            foreach ($r in @($results | Sort-Object Count -Descending | Select-Object -First 10)) {
-                $app = ($r.File -replace '^(?i)[a-z]:\\(ProgramData|Program Files( \(x86\))?)\\', '' -split '\\')[0]
-                $sample = $r.Sample | ForEach-Object { $s = "$_".Trim(); if ($s.Length -gt 300) { $s.Substring(0, 300) + '...' } else { $s } }
-                Add-Finding -Category 'Program logs' -Severity $(if ($r.Count -ge 500) { 'Medium' } else { 'Low' }) -Title "$app log shows $($r.Count) error lines" `
-                    -Description "The most recent part of this application log file contains many error/exception lines." `
-                    -Evidence (@("File: $($r.File)", "Last written: $($r.Modified.ToString('yyyy-MM-dd HH:mm'))", 'Most recent error lines:') + $sample) `
+            if ($netApps.Count -ge 2) {
+                Add-Finding -Category 'Network' -Severity 'High' -Title "$($netApps.Count) applications report DNS or connection failures in their logs" `
+                    -Description 'Several programs independently failed to resolve names or reach their servers in the last few days. That points to an intermittent network, DNS, proxy or firewall problem on this machine rather than a problem in each program.' `
+                    -Evidence ($netApps.Keys | ForEach-Object { $s = $netApps[$_].Sample; if ($s.Length -gt 220) { $s = $s.Substring(0, 220) + '...' }; "$_ ($($netApps[$_].Count) lines): $s" }) `
+                    -Fix "1. Check the DNS servers and that they respond reliably (run the test loop below for an hour).`n2. Look for NIC or virtual switch errors (driver/firmware updates, VMQ on Hyper-V hosts), flapping links and duplicate IPs.`n3. Check firewall/proxy rules for the agents' hosts and ports.`n4. If failures only appear right after boot, the network is starting late; that is usually harmless." `
+                    -Command "while (`$true) { '{0:HH:mm:ss} {1}' -f (Get-Date), [bool](Resolve-DnsName www.microsoft.com -DnsOnly -QuickTimeout -ErrorAction SilentlyContinue); Start-Sleep 10 }"
+            }
+            foreach ($app in @($byApp.Keys | Where-Object { $byApp[$_].Count -ge 20 } | Sort-Object { $byApp[$_].Count } -Descending | Select-Object -First 10)) {
+                $a = $byApp[$app]
+                $sample = $a.Sample | ForEach-Object { $s = "$_".Trim(); if ($s.Length -gt 300) { $s.Substring(0, 300) + '...' } else { $s } }
+                Add-Finding -Category 'Program logs' -Severity $(if ($a.Count -ge 500) { 'Medium' } else { 'Low' }) -Title "$app logs show $($a.Count) error lines" `
+                    -Description "Error-level lines in $($a.Files.Count) recent log file(s) of this application (warnings and connection failures are counted separately)." `
+                    -Evidence (@("Newest file: $($a.Newest.FullName)", "Last written: $($a.Newest.LastWriteTime.ToString('yyyy-MM-dd HH:mm'))", 'Most recent error lines:') + $sample) `
                     -Fix "Open the log and look at the recurring error. Common causes: expired licence, wrong service account password, unreachable server or database, full disk, or a version that needs updating. Check the vendor's support site for the error text." `
-                    -Command "notepad `"$($r.File)`""
+                    -Command "notepad `"$($a.Newest.FullName)`""
             }
         }
     }
@@ -1365,7 +2203,8 @@ function Start-Painfree {
                         $t = New-Object System.Data.DataTable; $t.Load($cmd.ExecuteReader()); , $t
                     }
                     $mem = (& $q "SELECT CAST(value_in_use AS bigint) AS v FROM sys.configurations WHERE name = 'max server memory (MB)'").Rows[0].v
-                    if ($mem -ge 2147483647) {
+                    # Express caps its own memory (about 1.4 GB), so max server memory does not matter there
+                    if ($mem -ge 2147483647 -and "$edition" -notmatch 'Express') {
                         Add-Finding -Category 'SQL Server' -Severity 'Medium' -Title "SQL Server ($inst) max server memory is not set" -Description 'By default SQL Server will take nearly all RAM and starve Windows and other services.' `
                             -Evidence 'max server memory (MB) = 2147483647 (default)' -Fix 'Set max server memory to leave 4 GB or 10-20% of RAM for Windows (whichever is larger).' `
                             -Command "EXEC sp_configure 'show advanced options', 1; RECONFIGURE; EXEC sp_configure 'max server memory (MB)', <value>; RECONFIGURE;"
@@ -1385,6 +2224,9 @@ FROM sys.databases d WHERE d.name <> 'tempdb' AND d.source_database_id IS NULL
                         }
                         if ($r.is_auto_shrink_on) { $shrink += $r.name }
                     }
+                    $PF.Info["SQL $inst"] = "$edition $ver"
+                    $dbList = foreach ($r in $dbs.Rows) { '{0,-30} {1,-8} {2,-7} last full: {3,-16} last log: {4}' -f $r.name, $r.state_desc, $r.recovery_model_desc, $(if ($r.last_full -is [DBNull]) { 'never' } else { $r.last_full.ToString('yyyy-MM-dd HH:mm') }), $(if ($r.last_log -is [DBNull]) { '-' } else { $r.last_log.ToString('yyyy-MM-dd HH:mm') }) }
+                    Add-Finding -Category 'SQL Server' -Severity 'Info' -Title "Databases and last backups ($inst, $(@($dbs.Rows).Count) databases)" -Description "$edition, version $ver. Backups made by tools that do not register in msdb (some image-level backups) will not show here." -Evidence $dbList -Fix 'Check every business database has a recent full backup and that restores are tested.'
                     if ($offline.Count) { Add-Finding -Category 'SQL Server' -Severity 'High' -Title "$($offline.Count) database(s) not online ($inst)" -Description 'Databases in SUSPECT, RECOVERY_PENDING, OFFLINE or similar states are unavailable.' -Evidence $offline -Fix 'Check the SQL ERRORLOG for the reason. SUSPECT/RECOVERY_PENDING usually means missing/corrupt files or a full disk.' }
                     if ($noFull.Count) { Add-Finding -Category 'SQL Server' -Severity 'High' -Title "$($noFull.Count) database(s) without a recent full backup ($inst)" -Description 'No full backup recorded in msdb in the last 7 days. If your backup product does not register in msdb, confirm backups another way.' -Evidence $noFull -Fix 'Set up a maintenance plan, Ola Hallengren''s scripts, or your backup product to back up all databases daily, and test restores.' }
                     if ($noLog.Count) { Add-Finding -Category 'SQL Server' -Severity 'Medium' -Title "$($noLog.Count) FULL-recovery database(s) without log backups ($inst)" -Description 'In FULL recovery the transaction log grows until a log backup runs. Without log backups the log file will fill the disk.' -Evidence $noLog -Fix 'Schedule transaction log backups (e.g. every 15-60 minutes), or switch to SIMPLE recovery if point-in-time restore is not needed.' -Command 'ALTER DATABASE [<db>] SET RECOVERY SIMPLE;' }
@@ -1411,7 +2253,10 @@ FROM sys.databases d WHERE d.name <> 'tempdb' AND d.source_database_id IS NULL
             if (-not $Quick) {
                 $dc = Invoke-Native 'dcdiag.exe' '/q' 240
                 if ($dc -and $dc.Trim()) {
-                    Add-Finding -Category 'Active Directory' -Severity 'High' -Title 'dcdiag reported failed tests' -Description 'dcdiag (run in quiet mode) only prints tests that failed.' `
+                    $failedTests = @([regex]::Matches($dc, '(?i)failed test\s+(\S+)') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+                    # A SystemLog failure only repeats errors already reported in the Event logs findings
+                    $onlyLog = $failedTests.Count -and -not @($failedTests | Where-Object { $_ -ne 'SystemLog' }).Count
+                    Add-Finding -Category 'Active Directory' -Severity $(if ($onlyLog) { 'Low' } else { 'High' }) -Title "dcdiag failed: $(if ($failedTests.Count) { $failedTests -join ', ' } else { 'see output' })" -Description $(if ($onlyLog) { 'Only the SystemLog test failed, which means the System log had errors in the last hour. Those errors are covered by the Event logs findings; fix them and this test passes.' } else { 'dcdiag (run in quiet mode) only prints tests that failed.' }) `
                         -Evidence ($dc -split "`r?`n" | Where-Object { $_.Trim() }) -Fix 'Address each failed test. Common ones: DNS registration (ipconfig /registerdns, restart Netlogon), SYSVOL/DFSR replication, time sync, and event log errors.' -Command 'dcdiag /v /c /e > "%TEMP%\dcdiag.txt"'
                 }
             }
@@ -1439,8 +2284,89 @@ FROM sys.databases d WHERE d.name <> 'tempdb' AND d.source_database_id IS NULL
                 }
             }
             if ($svcNames['Spooler'].State -eq 'Running') {
-                Add-Finding -Category 'Active Directory' -Severity 'Medium' -Title 'Print Spooler is running on a domain controller' -Description 'Microsoft recommends disabling the Print Spooler on DCs (PrintNightmare and coercion attacks).' `
-                    -Fix 'Stop and disable the Print Spooler service unless this DC is also a print server.' -Command 'Stop-Service Spooler; Set-Service Spooler -StartupType Disabled'
+                if ($PF.Roles -contains 'Print Server') {
+                    Add-Finding -Category 'Active Directory' -Severity 'Low' -Title 'This domain controller is also a print server' -Description 'Print sharing needs the Print Spooler, which Microsoft recommends disabling on DCs (PrintNightmare and authentication-coercion attacks). It is acceptable short-term if fully patched.' `
+                        -Fix 'Move the shared printers to a member server (or Universal Print) when convenient, then disable the spooler on the DC. Until then keep the DC fully patched and restrict Point and Print to approved servers.'
+                }
+                else {
+                    Add-Finding -Category 'Active Directory' -Severity 'Medium' -Title 'Print Spooler is running on a domain controller' -Description 'Microsoft recommends disabling the Print Spooler on DCs (PrintNightmare and coercion attacks). No shared printers were found on this DC.' `
+                        -Fix 'Stop and disable the Print Spooler service.' -Command 'Stop-Service Spooler; Set-Service Spooler -StartupType Disabled'
+                }
+            }
+            # LDAP signing and channel binding (NTLM relay to LDAP is a common domain takeover path)
+            $ntds = 'HKLM:\SYSTEM\CurrentControlSet\Services\NTDS\Parameters'
+            $ldapSign = Get-RegValue $ntds 'LDAPServerIntegrity'
+            $cbt = Get-RegValue $ntds 'LdapEnforceChannelBinding'
+            $ldapGaps = @()
+            if ($ldapSign -ne 2 -and $build -lt 26100) { $ldapGaps += "LDAP signing is not required (LDAPServerIntegrity = $(if ($null -eq $ldapSign) { 'not set (1)' } else { $ldapSign }))" }
+            if ($cbt -ne 2 -and $build -lt 26100) { $ldapGaps += "LDAPS channel binding is not enforced (LdapEnforceChannelBinding = $(if ($null -eq $cbt) { 'not set' } else { $cbt }))" }
+            if ($ldapGaps.Count) {
+                Add-Finding -Category 'Active Directory' -Severity 'Medium' -Title 'LDAP signing / channel binding not enforced' -Description 'Attackers relay captured NTLM authentication to LDAP to create accounts or grant themselves rights, often within minutes of getting on the network.' `
+                    -Evidence $ldapGaps -Fix "1. Check the Directory Service log for event 2889 (clients doing unsigned binds) and fix those clients first.`n2. Set 'Domain controller: LDAP server signing requirements' = Require signing and 'LDAP server channel binding token requirements' = Always in the Default Domain Controllers Policy." `
+                    -Reference 'https://learn.microsoft.com/troubleshoot/windows-server/active-directory/enable-ldap-signing-in-windows-server'
+            }
+            # Common AD attack paths (read-only queries)
+            if (Get-Module -ListAvailable ActiveDirectory) {
+                try {
+                    $dom = Get-ADDomain -ErrorAction Stop
+                    $krb = Get-ADUser krbtgt -Properties PasswordLastSet -ErrorAction Stop
+                    $krbAge = ((Get-Date) - $krb.PasswordLastSet).Days
+                    $PF.Info['krbtgt password age'] = "$krbAge days"
+                    if ($krbAge -gt 365) {
+                        Add-Finding -Category 'Active Directory' -Severity 'Medium' -Title "krbtgt password is $krbAge days old" -Description 'The krbtgt key signs every Kerberos ticket. If it was ever stolen (any past breach or ex-admin), the attacker can forge tickets ("golden tickets") until it is changed twice. Microsoft recommends rotating it regularly.' `
+                            -Evidence "PasswordLastSet: $($krb.PasswordLastSet)" -Fix 'Reset the krbtgt password twice, at least 10 hours apart (longer than the ticket lifetime), using Microsoft''s New-KrbtgtKeys.ps1 script. Make sure AD replication is healthy first.' `
+                            -Reference 'https://learn.microsoft.com/windows-server/identity/ad-ds/manage/forest-recovery-guide/ad-forest-recovery-resetting-the-krbtgt-password'
+                    }
+                    $privGroups = @('Domain Admins', 'Enterprise Admins', 'Schema Admins', 'Administrators')
+                    $priv = @{}
+                    foreach ($g in $privGroups) { foreach ($m in @(Get-ADGroupMember -Identity $g -Recursive -ErrorAction SilentlyContinue | Where-Object objectClass -eq 'user')) { $priv[$m.SamAccountName] = $m } }
+                    $privUsers = @(foreach ($n in $priv.Keys) { Get-ADUser $n -Properties PasswordLastSet, PasswordNeverExpires, LastLogonDate, Enabled, ServicePrincipalName -ErrorAction SilentlyContinue })
+                    $PF.Info['Privileged AD accounts'] = "$($privUsers.Count)"
+                    $privRows = @($privUsers | Sort-Object SamAccountName | ForEach-Object { '{0,-25} enabled:{1,-5} pwd set:{2:yyyy-MM-dd} never expires:{3,-5} last logon:{4}' -f $_.SamAccountName, $_.Enabled, $_.PasswordLastSet, $_.PasswordNeverExpires, $(if ($_.LastLogonDate) { $_.LastLogonDate.ToString('yyyy-MM-dd') } else { 'never' }) })
+                    $stalePriv = @($privUsers | Where-Object { $_.Enabled -and ($_.PasswordNeverExpires -or ($_.PasswordLastSet -and $_.PasswordLastSet -lt (Get-Date).AddYears(-1)) -or ($_.LastLogonDate -and $_.LastLogonDate -lt (Get-Date).AddDays(-90))) })
+                    if (@($privUsers | Where-Object Enabled).Count -gt 5 -or $stalePriv.Count) {
+                        Add-Finding -Category 'Active Directory' -Severity $(if (@($privUsers | Where-Object Enabled).Count -gt 10) { 'Medium' } else { 'Low' }) -Title "$(@($privUsers | Where-Object Enabled).Count) enabled domain admin-level accounts ($($stalePriv.Count) with old or non-expiring passwords or unused)" `
+                            -Description 'Every admin account is a target. Unused admin accounts, and admin passwords that never change, are how attackers who phish one person end up owning the domain.' `
+                            -Evidence $privRows -Fix 'Remove admin rights that are not needed, disable unused admin accounts, use separate admin accounts (not daily email accounts), set long unique passwords, and add the admins to the Protected Users group.'
+                    }
+                    $kerb = @($privUsers | Where-Object { $_.Enabled -and $_.ServicePrincipalName -and $_.SamAccountName -ne 'krbtgt' })
+                    if ($kerb.Count) {
+                        Add-Finding -Category 'Active Directory' -Severity 'High' -Title "$($kerb.Count) admin account(s) can be Kerberoasted" `
+                            -Description 'These privileged accounts have a service principal name, so any domain user can request a ticket for them and crack the password offline. A weak password here means instant domain admin.' `
+                            -Evidence ($kerb | ForEach-Object { "$($_.SamAccountName): $($_.ServicePrincipalName -join ', ')" }) -Fix 'Run the service under a group Managed Service Account (gMSA) or a non-admin account, or give it a 30+ character random password. Remove it from admin groups if possible.'
+                    }
+                    $asrep = @(Get-ADUser -Filter 'DoesNotRequirePreAuth -eq $true -and Enabled -eq $true' -ErrorAction SilentlyContinue)
+                    if ($asrep.Count) {
+                        Add-Finding -Category 'Active Directory' -Severity 'Medium' -Title "$($asrep.Count) account(s) do not require Kerberos pre-authentication" `
+                            -Description 'Anyone on the network can request encrypted data for these accounts and crack their passwords offline (AS-REP roasting).' -Evidence ($asrep | ForEach-Object SamAccountName) `
+                            -Fix 'Turn on "Do not require Kerberos preauthentication" = off for each account unless an old system truly needs it.' -Command 'Set-ADAccountControl -Identity "<user>" -DoesNotRequirePreAuth $false'
+                    }
+                    $deleg = @(Get-ADComputer -Filter 'TrustedForDelegation -eq $true -and PrimaryGroupID -ne 516 -and PrimaryGroupID -ne 521' -ErrorAction SilentlyContinue)
+                    $delegU = @(Get-ADUser -Filter 'TrustedForDelegation -eq $true' -ErrorAction SilentlyContinue)
+                    if ($deleg.Count -or $delegU.Count) {
+                        Add-Finding -Category 'Active Directory' -Severity 'Medium' -Title "$($deleg.Count + $delegU.Count) non-DC account(s) trusted for unconstrained delegation" `
+                            -Description 'Anyone who controls one of these machines can capture the Kerberos tickets of every user who connects to it, including domain admins and DCs (via printer-bug coercion).' `
+                            -Evidence (@($deleg | ForEach-Object { "Computer: $($_.Name)" }) + @($delegU | ForEach-Object { "User: $($_.SamAccountName)" })) -Fix 'Switch to constrained or resource-based constrained delegation, or remove delegation. Put admin accounts in Protected Users / mark them "sensitive and cannot be delegated".'
+                    }
+                    $quota = (Get-ADObject -Identity $dom.DistinguishedName -Properties 'ms-DS-MachineAccountQuota' -ErrorAction SilentlyContinue).'ms-DS-MachineAccountQuota'
+                    if ($quota -gt 0) {
+                        Add-Finding -Category 'Active Directory' -Severity 'Low' -Title "Any user can join $quota computers to the domain" -Description 'ms-DS-MachineAccountQuota lets every user create computer accounts, which several privilege-escalation attacks rely on (RBCD, noPac, certificate abuse).' `
+                            -Evidence "ms-DS-MachineAccountQuota = $quota" -Fix 'Set it to 0 and delegate domain-join rights to the people/accounts that build PCs.' -Command "Set-ADDomain -Identity '$($dom.DNSRoot)' -Replace @{'ms-DS-MachineAccountQuota'=0}"
+                    }
+                    $pre2k = @(Get-ADGroupMember -Identity 'S-1-5-32-554' -ErrorAction SilentlyContinue | Where-Object { $_.SID.Value -in 'S-1-1-0', 'S-1-5-7', 'S-1-5-11' })
+                    if ($pre2k.Count) {
+                        Add-Finding -Category 'Active Directory' -Severity 'Medium' -Title 'Pre-Windows 2000 Compatible Access includes Everyone, Anonymous or Authenticated Users' `
+                            -Description 'This legacy setting lets anonymous or any user read most of the directory, which helps attackers map users, groups and admins.' -Evidence ($pre2k | ForEach-Object Name) `
+                            -Fix 'Remove Everyone/Anonymous Logon (and Authenticated Users if nothing old depends on it) from the group, after checking for NT4-era applications.'
+                    }
+                    $inactive = @(Search-ADAccount -AccountInactive -TimeSpan 90.00:00:00 -UsersOnly -ErrorAction SilentlyContinue | Where-Object Enabled)
+                    if ($inactive.Count -ge 5) {
+                        Add-Finding -Category 'Active Directory' -Severity 'Low' -Title "$($inactive.Count) enabled user accounts unused for 90+ days" -Description 'Old accounts of former staff are a favourite target for password spraying because nobody notices when they are used.' `
+                            -Evidence ($inactive | Sort-Object LastLogonDate | Select-Object -First 40 | ForEach-Object { "$($_.SamAccountName)  last logon $(if ($_.LastLogonDate) { $_.LastLogonDate.ToString('yyyy-MM-dd') } else { 'never' })" }) `
+                            -Fix 'Disable accounts of people who have left (and move them to a disabled OU); review service accounts.' -Command 'Search-ADAccount -AccountInactive -TimeSpan 90.00:00:00 -UsersOnly | Where-Object Enabled | Select-Object SamAccountName, LastLogonDate'
+                    }
+                }
+                catch { $PF.Errors.Add([pscustomobject]@{ Check = 'Active Directory security queries'; Error = ($_.Exception.Message -split "`r?`n")[0] }) }
             }
         }
     }
@@ -1500,6 +2426,18 @@ FROM sys.databases d WHERE d.name <> 'tempdb' AND d.source_database_id IS NULL
                 Add-Finding -Category 'Hyper-V' -Severity 'High' -Title "$($rep.Count) VM replica(s) unhealthy" -Description 'Hyper-V Replica is not keeping the replica copies up to date.' `
                     -Evidence ($rep | ForEach-Object { "$($_.VMName): $($_.Health) $($_.State)" }) -Fix 'Check the replication state in Hyper-V Manager; resume or resynchronise replication.' -Command 'Resume-VMReplication -VMName "<vm>"'
             }
+            foreach ($sw in @(Get-VMSwitch -SwitchType External -ErrorAction SilentlyContinue)) {
+                $nic = Get-NetAdapter -InterfaceDescription $sw.NetAdapterInterfaceDescription -ErrorAction SilentlyContinue
+                if (-not $nic -or "$($nic.LinkSpeed)" -notmatch '^1 Gbps$') { continue }
+                $vmq = Get-NetAdapterVmq -Name $nic.Name -ErrorAction SilentlyContinue
+                $errs = 0; foreach ($k in $PF.Events.Keys) { if ($k -match 'VmSwitch\|260$') { $errs += $PF.Events[$k] } }
+                if ($vmq -and $vmq.Enabled) {
+                    Add-Finding -Category 'Hyper-V' -Severity $(if ($errs) { 'Medium' } else { 'Low' }) -Title "VMQ is enabled on 1 GbE adapter '$($nic.Name)' behind switch '$($sw.Name)'" `
+                        -Description 'VMQ gives little benefit at 1 Gbps and is a long-standing cause of slow or dropped VM network traffic with some drivers. Microsoft and NIC vendors recommend turning it off on 1 GbE adapters.' `
+                        -Evidence @("$($nic.Name): $($nic.InterfaceDescription), $($nic.LinkSpeed), driver $($nic.DriverVersion)", "VmSwitch 260 errors in the scan window: $errs") `
+                        -Fix 'Update the NIC driver/firmware first. Then, in a maintenance window (VM traffic blips briefly), disable VMQ on this physical adapter.' -Command "Disable-NetAdapterVmq -Name '$($nic.Name)'"
+                }
+            }
             $turnoff = @($vms | Where-Object { "$($_.AutomaticStopAction)" -eq 'TurnOff' })
             if ($turnoff.Count) {
                 Add-Finding -Category 'Hyper-V' -Severity 'Low' -Title "$($turnoff.Count) VM(s) are powered off hard when the host shuts down" -Description 'AutomaticStopAction = TurnOff is like pulling the power on the VM during host restarts.' `
@@ -1525,6 +2463,16 @@ FROM sys.databases d WHERE d.name <> 'tempdb' AND d.source_database_id IS NULL
             elseif (Test-Path 'HKLM:\SOFTWARE\Microsoft\ExchangeServer\v14') {
                 Add-Finding -Category 'Exchange' -Severity 'Critical' -Title 'Exchange 2010 is installed (ended 2020-10-13)' -Description 'Exchange 2010 has been unsupported for years and has critical unpatched vulnerabilities.' -Fix 'Migrate off Exchange 2010 urgently.'
             }
+            # Exchange Emergency Mitigation Service applies Microsoft's mitigations for unpatched flaws automatically
+            $eems = $svcNames['MSExchangeMitigation']
+            if (-not $eems -or $eems.State -ne 'Running' -or $eems.StartMode -eq 'Disabled') {
+                Add-Finding -Category 'Exchange' -Severity 'High' -Title 'Exchange Emergency Mitigation Service is not running' `
+                    -Description 'When Microsoft cannot patch an exploited Exchange flaw in time (as with the Outlook on the web zero-day still unpatched in December 2026), it ships a mitigation through this service. Without it the server stays exposed until someone applies the mitigation by hand.' `
+                    -Evidence $(if ($eems) { "MSExchangeMitigation: $($eems.State), $($eems.StartMode)" } else { 'MSExchangeMitigation service not found (Exchange 2016 CU22 / 2019 CU11 or later needed)' }) `
+                    -Fix "1. Start the service and set it to Automatic; check Get-OrganizationConfig | fl MitigationsEnabled is True.`n2. Until then, apply current mitigations with the Exchange On-premises Mitigation Tool (EOMT) and run the Exchange Health Checker script.`n3. Make sure the server is on the latest CU and SU, and do not publish OWA/ECP to the internet without pre-authentication if you can avoid it." `
+                    -Command "Set-Service MSExchangeMitigation -StartupType Automatic; Start-Service MSExchangeMitigation" `
+                    -Reference 'https://learn.microsoft.com/exchange/exchange-emergency-mitigation-service'
+            }
             try {
                 Add-PSSnapin Microsoft.Exchange.Management.PowerShell.SnapIn -ErrorAction Stop
                 $q = @(Get-Queue -ErrorAction Stop | Where-Object { $_.MessageCount -gt 100 })
@@ -1538,6 +2486,52 @@ FROM sys.databases d WHERE d.name <> 'tempdb' AND d.source_database_id IS NULL
     }
 
     #endregion
+
+    if ($PF.Roles -contains 'RDS Session Host') {
+        Invoke-Check 'Remote Desktop Services' {
+            $core = Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\RCM\Licensing Core' 'LicensingMode'
+            $polMode = Get-RegValue 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services' 'LicensingMode'
+            $polSrv = Get-RegValue 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services' 'LicenseServers'
+            $mode = if ($polMode) { $polMode } else { $core }
+            $PF.Info['RDS licensing'] = "Mode $(switch ($mode) { 2 { 'Per Device' } 4 { 'Per User' } default { "not configured ($mode)" } })$(if ($polSrv) { ", licence server $polSrv" })"
+            if ($mode -notin 2, 4) {
+                Add-Finding -Category 'Remote Desktop' -Severity 'Medium' -Title 'RDS licensing mode is not configured' -Description 'Without a licensing mode and licence server, the RD Session Host stops accepting user logons when its 120-day grace period ends.' `
+                    -Evidence "LicensingMode = $mode (2 = Per Device, 4 = Per User, 5 = not configured)" -Fix 'Set the licensing mode and licence server by Group Policy (Computer > Administrative Templates > Windows Components > Remote Desktop Services > Remote Desktop Session Host > Licensing) or in Server Manager > RDS > Deployment Properties.'
+            }
+            # RDP certificate: self-signed certs cause warnings and train users to click through them
+            $ts = Get-CimInstance -Namespace root\cimv2\TerminalServices -ClassName Win32_TSGeneralSetting -Filter "TerminalName='RDP-Tcp'" -ErrorAction SilentlyContinue
+            if ($ts -and $ts.SSLCertificateSHA1Hash) {
+                $cert = Get-Item "Cert:\LocalMachine\Remote Desktop\$($ts.SSLCertificateSHA1Hash)" -ErrorAction SilentlyContinue
+                if (-not $cert) { $cert = Get-Item "Cert:\LocalMachine\My\$($ts.SSLCertificateSHA1Hash)" -ErrorAction SilentlyContinue }
+                if ($cert -and $cert.NotAfter -lt (Get-Date)) {
+                    Add-Finding -Category 'Remote Desktop' -Severity 'Medium' -Title 'The RDP certificate has expired' -Description 'Users get certificate warnings on every connection, and some clients refuse to connect.' `
+                        -Evidence "$($cert.Subject) expired $($cert.NotAfter.ToString('yyyy-MM-dd'))" -Fix 'Renew the certificate and assign it in Server Manager > RDS > Deployment Properties > Certificates.'
+                }
+            }
+            $sessions = @(Get-CimInstance Win32_LogonSession -Filter 'LogonType=10' -ErrorAction SilentlyContinue)
+            $PF.Info['RDS sessions'] = "$($sessions.Count) remote session(s) at scan time"
+        }
+    }
+
+    Invoke-Check 'Recently exploited flaws (patch watchlist)' {
+        # Flaws actively exploited in the wild. Flag when the matching role is present and no update has been installed since the fix.
+        # Add new entries at the top as Microsoft/CISA publish them.
+        $watch = @(
+            @{ Date = '2026-12-08'; Role = 'IIS (web server)'; Name = 'HTTP.sys "IIS2Bleed" (CVE-2026-145705) and .NET Framework "NemesIIS" (CVE-2026-142748), both exploited, in CISA KEV' }
+        )
+        $last = $PF['LastUpdate']
+        if (-not $last) { return }
+        foreach ($w in $watch) {
+            $fixed = [datetime]$w.Date
+            if ($PF.Roles -contains $w.Role -and $last -lt $fixed) {
+                Add-Finding -Category 'Updates' -Severity 'Critical' -Title "$($w.Role) is missing the fix for an actively exploited flaw" `
+                    -Description "Microsoft fixed $($w.Name) on $($w.Date). Attackers are already using it. This machine's last update was installed before that date." `
+                    -Evidence "Last update installed: $($last.ToString('yyyy-MM-dd'))   Fix released: $($w.Date)" `
+                    -Fix 'Install the latest cumulative update (and .NET Framework update) now and restart. If the server is internet-facing and was unpatched, also check web logs for unusual requests and rotate secrets stored in web.config.' `
+                    -Command 'UsoClient StartInteractiveScan' -Reference 'https://www.cisa.gov/known-exploited-vulnerabilities-catalog'
+            }
+        }
+    }
 
     #region ---------- Report ----------
 
@@ -1654,9 +2648,39 @@ render();
 '@
     $html = $html.Replace('__DATA__', $json)
 
+    # The Desktop of the person signed in to this session, even when the
+    # elevated prompt runs as a different admin account (or as SYSTEM).
+    function Get-UserDesktop {
+        $own = [Environment]::GetFolderPath('Desktop')
+        try {
+            $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            $sid = $null
+            $mySession = (Get-Process -Id $PID).SessionId
+            # Owner of explorer.exe in this session, else the console user
+            foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" -ErrorAction Stop | Sort-Object { $_.SessionId -ne $mySession })) {
+                $o = Invoke-CimMethod -InputObject $p -MethodName GetOwnerSid -ErrorAction SilentlyContinue
+                if ($o -and $o.Sid) { $sid = $o.Sid; break }
+            }
+            if (-not $sid) {
+                $u = (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).UserName
+                if ($u) { $sid = (New-Object Security.Principal.NTAccount $u).Translate([Security.Principal.SecurityIdentifier]).Value }
+            }
+            if (-not $sid -or $sid -eq $me) { return $own }
+            $prof = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid" -ErrorAction Stop).ProfileImagePath
+            $cand = @()
+            # Read unexpanded: %USERPROFILE% must be the user's, not ours
+            $usf = Get-Item "Registry::HKEY_USERS\$sid\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders" -ErrorAction SilentlyContinue
+            $raw = if ($usf) { $usf.GetValue('Desktop', $null, 'DoNotExpandEnvironmentNames') }
+            if ($raw) { $cand += ($raw -replace '(?i)%USERPROFILE%', $prof) }
+            $cand += (Join-Path $prof 'Desktop'), (Join-Path $prof 'OneDrive\Desktop')
+            foreach ($c in $cand) { $c = [Environment]::ExpandEnvironmentVariables($c); if ($c -and (Test-Path -LiteralPath $c)) { return $c } }
+        } catch { }
+        return $own
+    }
+
     if (-not $OutputPath) {
-        $desk = [Environment]::GetFolderPath('Desktop')
-        if (-not $desk -or -not (Test-Path $desk)) { $desk = $env:TEMP }
+        $desk = Get-UserDesktop
+        if (-not $desk -or -not (Test-Path $desk)) { $desk = [IO.Path]::GetTempPath() }
         $OutputPath = Join-Path $desk ("Painfree-{0}-{1:yyyyMMdd-HHmm}.html" -f $env:COMPUTERNAME, (Get-Date))
     }
     elseif ((Test-Path $OutputPath -PathType Container)) {
@@ -1671,9 +2695,64 @@ render();
     Write-Host "  Report: $OutputPath" -ForegroundColor Green
     Write-Host "  Data:   $jsonPath" -ForegroundColor DarkGray
     Write-Host ''
+    if ($Upload) {
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+            Add-Type -AssemblyName System.Security
+            $tokenSource = 'parameter'
+            if (-not $UploadToken -and $env:PAINFREE_TOKEN) { $UploadToken = $env:PAINFREE_TOKEN; $tokenSource = 'PAINFREE_TOKEN' }
+            if (-not $UploadToken -and -not $SaveToken -and (Test-Path -LiteralPath $tokenFile)) {
+                # Saved with LocalMachine DPAPI scope so scheduled tasks running as SYSTEM can use it; the file is restricted to Administrators and SYSTEM.
+                $bytes = [Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($tokenFile), $null, [Security.Cryptography.DataProtectionScope]::LocalMachine)
+                $UploadToken = [Text.Encoding]::UTF8.GetString($bytes)
+                $tokenSource = 'saved'
+            }
+            if (-not $UploadToken) {
+                $sec = Read-Host "  GitHub token for $UploadRepo (input hidden)" -AsSecureString
+                $UploadToken = [Runtime.InteropServices.Marshal]::PtrToStringBSTR([Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec))
+                $tokenSource = 'prompt'
+            }
+            $UploadToken = $UploadToken.Trim()
+            $headers = @{ Authorization = "Bearer $UploadToken"; Accept = 'application/vnd.github+json'; 'X-GitHub-Api-Version' = '2022-11-28'; 'User-Agent' = "Painfree/$PainfreeVersion" }
+            $repoInfo = Invoke-RestMethod -Uri "https://api.github.com/repos/$UploadRepo" -Headers $headers -ErrorAction Stop
+            if (-not $repoInfo.private) { throw "$UploadRepo is public. Scan results contain sensitive details, so Painfree only uploads to a private repository." }
+            if ($SaveToken) {
+                $dir = Split-Path $tokenFile
+                if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+                $acl = New-Object Security.AccessControl.DirectorySecurity
+                $acl.SetAccessRuleProtection($true, $false)
+                foreach ($sid in 'S-1-5-32-544', 'S-1-5-18') {
+                    $id = New-Object Security.Principal.SecurityIdentifier $sid
+                    $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule $id, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
+                }
+                Set-Acl -LiteralPath $dir -AclObject $acl
+                $enc = [Security.Cryptography.ProtectedData]::Protect([Text.Encoding]::UTF8.GetBytes($UploadToken), $null, [Security.Cryptography.DataProtectionScope]::LocalMachine)
+                [IO.File]::WriteAllBytes($tokenFile, $enc)
+                Write-Host "  Upload token saved (encrypted) to $tokenFile" -ForegroundColor Green
+            }
+            $folder = 'results/{0}/{1:yyyy-MM-dd_HHmm}' -f ($env:COMPUTERNAME -replace '[^A-Za-z0-9_-]', '_'), (Get-Date)
+            foreach ($f in @(@{ Local = $jsonPath; Name = 'report.json' }, @{ Local = $OutputPath; Name = 'report.html' })) {
+                $body = @{
+                    message = "Painfree scan of $env:COMPUTERNAME ($score/100)"
+                    content = [Convert]::ToBase64String([IO.File]::ReadAllBytes($f.Local))
+                } | ConvertTo-Json
+                Invoke-RestMethod -Method Put -Uri "https://api.github.com/repos/$UploadRepo/contents/$folder/$($f.Name)" -Headers $headers -Body $body -ContentType 'application/json' -ErrorAction Stop | Out-Null
+            }
+            Write-Host "  Uploaded: https://github.com/$UploadRepo/tree/$($repoInfo.default_branch)/$folder" -ForegroundColor Green
+        }
+        catch {
+            $msg = $_.Exception.Message
+            if ($_.ErrorDetails.Message) { $msg += " - $($_.ErrorDetails.Message)" }
+            if ($tokenSource -eq 'saved' -and $msg -match '401|Bad credentials') { $msg += ' (the saved token is invalid or expired; run again with -Upload -SaveToken to replace it)' }
+            Write-Host "  Upload failed: $msg" -ForegroundColor Red
+            Write-Host '  The report is still saved locally (see above).' -ForegroundColor DarkGray
+        }
+        finally { $UploadToken = $null }
+        Write-Host ''
+    }
     if (-not $NoOpen) { try { Start-Process $OutputPath } catch { Write-Host '  (Could not open a browser. Copy the report to a PC to view it.)' -ForegroundColor DarkGray } }
 
     #endregion
 }
 
-Start-Painfree -Days $Days -OutputPath $OutputPath -NoOpen:$NoOpen -Quick:$Quick
+Start-Painfree -Days $Days -OutputPath $OutputPath -NoOpen:$NoOpen -Quick:$Quick -Upload:$Upload -UploadRepo $UploadRepo -UploadToken $UploadToken -SaveToken:$SaveToken -ClearToken:$ClearToken
